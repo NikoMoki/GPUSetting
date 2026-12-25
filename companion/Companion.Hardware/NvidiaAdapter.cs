@@ -13,19 +13,10 @@ public class NvidiaAdapter : IGpuAdapter
     public string ManufacturerName => "NVIDIA";
     public GpuManufacturer Manufacturer => GpuManufacturer.NVIDIA;
 
-    public bool IsAvailable { get; }
-    public string? AvailabilityReason { get; }
+    public bool IsAvailable => DetectAll().Count > 0;
+    public string? AvailabilityReason => IsAvailable ? null : "No NVIDIA graphics controller detected via WMI.";
 
-    public NvidiaAdapter()
-    {
-        // NVIDIA adapter is "available" if WMI reports an NVIDIA controller.
-        // Actual low-level control (NVML) is optional; capabilities are reported
-        // per-GPU in GetCapabilities.
-        var nvidiaGpus = WmiHelper.Query("Win32_VideoController", "Name LIKE '%NVIDIA%' OR Name LIKE '%GeForce%' OR Name LIKE '%Quadro%' OR Name LIKE '%Tesla%'",
-            "Name", "DriverVersion", "AdapterRAM", "VideoProcessor", "PNPDeviceID");
-        IsAvailable = nvidiaGpus.Count > 0;
-        AvailabilityReason = IsAvailable ? null : "No NVIDIA graphics controller detected via WMI.";
-    }
+    public NvidiaAdapter() { }
 
     public GpuInfo Detect()
     {
@@ -53,7 +44,7 @@ public class NvidiaAdapter : IGpuAdapter
                 DriverVersion = driver,
                 PnpDeviceId = pnp,
                 VideoMemoryMb = ram.HasValue ? ram.Value / 1024u / 1024u : null,
-                BusType = "PCIe",
+                BusType = null,
                 Capabilities = new Dictionary<string, bool>
                 {
                     ["core_clock"] = false,

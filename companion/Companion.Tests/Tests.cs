@@ -57,6 +57,45 @@ public class SecurityTests
     }
 
     [Fact]
+    public void AccessToken_ExpiresOnIdleAndAbsoluteLifetimes()
+    {
+        var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
+        var service = new LocalAccessTokenService(clock);
+        var idleToken = service.IssueToken();
+        clock.Advance(TimeSpan.FromMinutes(31));
+        Assert.False(service.ValidateToken(idleToken));
+
+        var maximumLifetimeClock = new MutableTimeProvider(DateTimeOffset.UtcNow);
+        service = new LocalAccessTokenService(maximumLifetimeClock);
+        var maximumLifetimeToken = service.IssueToken();
+        for (var minute = 0; minute < 16; minute++)
+        {
+            maximumLifetimeClock.Advance(TimeSpan.FromMinutes(29));
+            Assert.True(service.ValidateToken(maximumLifetimeToken));
+        }
+        maximumLifetimeClock.Advance(TimeSpan.FromMinutes(16));
+        Assert.False(service.ValidateToken(maximumLifetimeToken));
+    }
+
+    [Fact]
+    public void BootstrapSecret_IsSingleUseAndExpires()
+    {
+        var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
+        var service = new BootstrapSecretService(clock);
+        var secret = service.Create();
+
+        Assert.True(service.TryGetDeliverySecret(out var deliveredSecret, out _));
+        Assert.Equal(secret, deliveredSecret);
+        Assert.True(service.Consume(secret));
+        Assert.False(service.Consume(secret));
+
+        secret = service.Create();
+        clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.False(service.TryGetDeliverySecret(out _, out _));
+        Assert.False(service.Consume(secret));
+    }
+
+    [Fact]
     public void RequestValidator_SettingRange()
     {
         Assert.True(RequestValidator.IsValidSettingValue(50, 0, 100));
@@ -66,6 +105,13 @@ public class SecurityTests
         Assert.False(RequestValidator.IsValidGpuId(null));
         Assert.True(RequestValidator.IsValidGpuId("gpu-123"));
         Assert.False(RequestValidator.IsValidProfileName(""));
+    }
+
+    private sealed class MutableTimeProvider(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset _now = now;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan duration) => _now += duration;
     }
 }
 
@@ -325,8 +371,26 @@ public class BenchmarkEngineTests
         Assert.Equal(0, result.Result.ResolutionWidth);
         Assert.Equal(0, result.Result.ResolutionHeight);
         Assert.Equal("1920x1080", result.Result.ConfigurationSnapshot["requested_resolution"]);
+        Assert.Equal("5", result.Result.ConfigurationSnapshot["warmup_seconds"]);
         Assert.Equal(60, result.Result.DurationSeconds);
         engine.Complete(cancelled: true);
+    }
+
+    [Fact]
+    public void CustomBenchmark_RejectsNonFiniteDuration()
+    {
+        using var manager = new GpuAdapterManager(true);
+        using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_duration_{Guid.NewGuid():N}.db"));
+        using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
+        using var engine = new BenchmarkEngine(monitoring, new BenchmarkRepository(db), manager);
+
+        Assert.Throws<ArgumentException>(() => engine.Start(new BenchmarkConfiguration
+        {
+            Mode = BenchmarkMode.Custom,
+            ModelId = "abcdef0123456789abcdef0123456789",
+            DurationSeconds = double.NaN,
+            GpuId = "mock-nvidia-rtx-4080"
+        }));
     }
 
     [Fact]
@@ -347,7 +411,6 @@ public class BenchmarkEngineTests
             DurationSeconds = 1,
             GpuId = "mock-nvidia-rtx-4080"
         });
-        engine.AddFrameSamples(new[] { new BenchmarkFrameSample { FrameTimeMs = 16.67 } });
         var completed = engine.Complete(cancelled: true);
 
         Assert.False(completed.Success);
@@ -377,13 +440,13 @@ public class BenchmarkEngineTests
         };
 
         engine.Start(config);
-        engine.AddFrameSamples(new[]
+        engine.SubmitRendererMeasurement(new[]
         {
+            new BenchmarkFrameSample { FrameTimeMs = 900, IsWarmup = true },
             new BenchmarkFrameSample { FrameTimeMs = 16.6666666667 },
             new BenchmarkFrameSample { FrameTimeMs = 20 },
             new BenchmarkFrameSample { FrameTimeMs = 25 }
-        });
-        engine.SetRendererMetadata(1920, 1080, 1, 1, 3, 1200, config.ModelId);
+        }, RendererMetadata(config.ModelId));
 
         var completed = engine.Complete();
         Assert.True(completed.Success);
@@ -393,6 +456,8 @@ public class BenchmarkEngineTests
         Assert.InRange(completed.Result.AverageFrameTimeMs!.Value, 20.55, 20.57);
         Assert.Equal(config.ModelId, completed.Result.ModelId);
         Assert.Equal(24.5, double.Parse(completed.Result.ConfigurationSnapshot["frame_time_p95_ms"], System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(24.9, double.Parse(completed.Result.ConfigurationSnapshot["frame_time_p99_ms"], System.Globalization.CultureInfo.InvariantCulture), 1);
+        Assert.Equal("PossibleMatch", completed.Result.ConfigurationSnapshot["renderer_identity_status"]);
         Assert.Equal(1, completed.Result.DurationSeconds);
         Assert.Equal("1", completed.Result.ConfigurationSnapshot["measurement_duration_seconds"]);
         Assert.Equal(config.ModelId, repository.GetById(completed.Result.Id)?.ModelId);
@@ -416,7 +481,7 @@ public class BenchmarkEngineTests
 
         var completed = engine.Complete();
         Assert.False(completed.Success);
-        Assert.Equal("No measured frame samples were received.", completed.ErrorMessage);
+        Assert.Equal("Actual renderer metadata was not received.", completed.ErrorMessage);
     }
 
     [Fact]
@@ -436,7 +501,9 @@ public class BenchmarkEngineTests
             DurationSeconds = 1,
             GpuId = "mock-nvidia-rtx-4080"
         });
-        engine.AddFrameSamples(new[] { new BenchmarkFrameSample { FrameTimeMs = 16.67 } });
+        Assert.Throws<ArgumentException>(() => engine.SubmitRendererMeasurement(
+            new[] { new BenchmarkFrameSample { FrameTimeMs = 16.67 } },
+            null));
 
         var completed = engine.Complete();
 
@@ -444,6 +511,90 @@ public class BenchmarkEngineTests
         Assert.Equal("Actual renderer metadata was not received.", completed.ErrorMessage);
         Assert.Empty(repository.GetAll());
     }
+
+    [Fact]
+    public void SubmitRendererMeasurement_RejectsInvalidBatchWithoutPartialMutation()
+    {
+        using var manager = new GpuAdapterManager(true);
+        using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_invalid_{Guid.NewGuid():N}.db"));
+        using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
+        using var engine = new BenchmarkEngine(monitoring, new BenchmarkRepository(db), manager);
+        var modelId = "abcdef0123456789abcdef0123456789";
+        engine.Start(new BenchmarkConfiguration
+        {
+            Mode = BenchmarkMode.Custom,
+            ModelId = modelId,
+            DurationSeconds = 1,
+            GpuId = "mock-nvidia-rtx-4080"
+        });
+
+        Assert.Throws<ArgumentException>(() => engine.SubmitRendererMeasurement(
+            new[]
+            {
+                new BenchmarkFrameSample { FrameTimeMs = 16 },
+                new BenchmarkFrameSample { FrameTimeMs = double.NaN }
+            },
+            RendererMetadata(modelId)));
+        Assert.Throws<ArgumentException>(() => engine.SubmitRendererMeasurement(
+            new[] { new BenchmarkFrameSample { FrameTimeMs = 16 } },
+            RendererMetadata(modelId, renderWidth: 1280)));
+        Assert.Throws<ArgumentException>(() => engine.SubmitRendererMeasurement(
+            new[] { new BenchmarkFrameSample { FrameTimeMs = 16, IsWarmup = true } },
+            RendererMetadata(modelId)));
+
+        engine.SubmitRendererMeasurement(
+            new[] { new BenchmarkFrameSample { FrameTimeMs = 16 } },
+            RendererMetadata(modelId));
+        var completed = engine.Complete();
+
+        Assert.True(completed.Success);
+        Assert.Equal(62.5, completed.Result.AverageFps);
+    }
+
+    [Fact]
+    public void Complete_ClearsTheActiveRunBeforeReturning()
+    {
+        using var manager = new GpuAdapterManager(true);
+        using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_lifecycle_{Guid.NewGuid():N}.db"));
+        using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
+        using var engine = new BenchmarkEngine(monitoring, new BenchmarkRepository(db), manager);
+        var configuration = new BenchmarkConfiguration
+        {
+            Mode = BenchmarkMode.Custom,
+            ModelId = "abcdef0123456789abcdef0123456789",
+            DurationSeconds = 1,
+            GpuId = "mock-nvidia-rtx-4080"
+        };
+
+        engine.Start(configuration);
+        engine.Complete(cancelled: true);
+
+        Assert.False(engine.IsRunning);
+        Assert.Throws<InvalidOperationException>(() => engine.Complete());
+        engine.Start(configuration);
+        Assert.True(engine.IsRunning);
+    }
+
+    private static BenchmarkRendererMetadata RendererMetadata(
+        string? modelId,
+        int renderWidth = 1920,
+        double durationSeconds = 1) => new()
+    {
+        RenderWidth = renderWidth,
+        RenderHeight = 1080,
+        DevicePixelRatio = 1,
+        DurationSeconds = durationSeconds,
+        DrawCalls = 3,
+        TriangleCount = 1200,
+        ModelId = modelId,
+        WebGlVersion = "WebGL 2.0",
+        WebGlVendor = "WebKit",
+        WebGlRenderer = "WebKit WebGL",
+        UnmaskedVendor = "NVIDIA",
+        UnmaskedRenderer = "NVIDIA GeForce RTX",
+        RendererIdentityStatus = "PossibleMatch",
+        ContextAttributesJson = "{\"antialias\":true}"
+    };
 }
 
 public class BenchmarkComparisonTests
@@ -462,7 +613,12 @@ public class BenchmarkComparisonTests
                 ["resolution_actual"] = "1920x1080",
                 ["device_pixel_ratio"] = "1",
                 ["quality"] = "High",
-                ["rendering_options"] = "{\"aa\":true}"
+                ["rendering_options"] = "{\"aa\":true}",
+                ["warmup_seconds"] = "5",
+                ["gpu_driver"] = "driver-a",
+                ["webgl_renderer_identity"] = "GPU A",
+                ["renderer_identity_status"] = "PossibleMatch",
+                ["webgl_context_attributes"] = "{\"antialias\":true}"
             }
         };
         var second = new BenchmarkResult
@@ -475,7 +631,12 @@ public class BenchmarkComparisonTests
                 ["scene"] = "builtin-standard",
                 ["device_pixel_ratio"] = "1",
                 ["quality"] = "High",
-                ["rendering_options"] = "{\"aa\":true}"
+                ["rendering_options"] = "{\"aa\":true}",
+                ["warmup_seconds"] = "5",
+                ["gpu_driver"] = "driver-a",
+                ["webgl_renderer_identity"] = "GPU B",
+                ["renderer_identity_status"] = "PossibleMatch",
+                ["webgl_context_attributes"] = "{\"antialias\":true}"
             }
         };
 
@@ -483,6 +644,7 @@ public class BenchmarkComparisonTests
 
         Assert.Contains("Actual render resolutions differ or are missing.", warnings);
         Assert.Contains("Runs used different GPUs; this is a cross-GPU comparison.", warnings);
+        Assert.Contains("WebGL renderer strings differ or are missing.", warnings);
         Assert.DoesNotContain("Scenes differ.", warnings);
     }
 
@@ -585,6 +747,23 @@ public class ModelStorageSecurityTests
     }
 
     [Fact]
+    public async Task SaveFilesAsync_RejectsTraversalAndCleansStagingFiles()
+    {
+        var root = NewTempDirectory();
+        var storage = CreateStorage(root);
+        var storageId = ModelStorageService.NewStorageId();
+        var file = new FormFile(new MemoryStream(new byte[] { 1, 2, 3 }), 0, 3, "files", "model.glb");
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => storage.SaveFilesAsync(
+            storageId,
+            new (IFormFile File, string RelativeName)[] { (file, "../outside.glb") }));
+
+        Assert.False(File.Exists(Path.Combine(root, "outside.glb")));
+        Assert.False(Directory.Exists(Path.Combine(root, storageId)));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+    }
+
+    [Fact]
     public async Task SaveFilesAsync_RejectsStorageRootInsideDirectoryLink()
     {
         var root = NewTempDirectory();
@@ -647,6 +826,42 @@ VALUES (@id, 'Legacy model', @path, '', '', 'obj', 12, 0, @imported, NULL)";
         Assert.Matches("^[0-9a-f]{32}$", migrated.StorageId);
         Assert.Equal("legacy model", File.ReadAllText(storage.ResolveMainFile(migrated)));
         Assert.True(File.Exists(legacyFile));
+    }
+
+    [Fact]
+    public void MigrateLegacyModels_LeavesOutsideLegacyPathsUnchanged()
+    {
+        var root = NewTempDirectory();
+        var legacyRoot = Path.Combine(root, "legacy");
+        Directory.CreateDirectory(legacyRoot);
+        var outsideDirectory = Path.Combine(root, "outside");
+        Directory.CreateDirectory(outsideDirectory);
+        var outsideFile = Path.Combine(outsideDirectory, "scene.obj");
+        File.WriteAllText(outsideFile, "outside model");
+
+        using var db = new DatabaseContext(Path.Combine(root, "models.db"));
+        var repository = new ModelRepository(db);
+        var id = Guid.NewGuid().ToString("N");
+        using (var connection = db.CreateConnection())
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = @"
+INSERT INTO models (id, name, file_path, storage_id, main_file_name, format,
+    file_size_bytes, has_textures, imported_at, preview_image_path)
+VALUES (@id, 'Outside model', @path, '', '', 'obj', 12, 0, @imported, NULL)";
+            command.Parameters.AddWithValue("@id", id);
+            command.Parameters.AddWithValue("@path", outsideFile);
+            command.Parameters.AddWithValue("@imported", DateTime.UtcNow.ToString("o"));
+            command.ExecuteNonQuery();
+        }
+
+        CreateStorage(Path.Combine(root, "storage"), legacyRoot).MigrateLegacyModels(repository);
+
+        var unchanged = repository.GetById(id)!;
+        Assert.Empty(unchanged.StorageId);
+        Assert.Empty(unchanged.MainFileName);
+        Assert.Equal("outside model", File.ReadAllText(outsideFile));
     }
 
     [Fact]
@@ -739,16 +954,13 @@ public class ModelEndpointAuthorizationTests
 
         var download = await app.Client.GetAsync($"/api/model/{modelId}/file");
         var delete = await app.Client.DeleteAsync($"/api/model/{modelId}");
-        using var forgedOriginRequest = new HttpRequestMessage(HttpMethod.Post, "/api/session/bootstrap")
-        {
-            Content = System.Net.Http.Json.JsonContent.Create(new { secret = "not-the-launch-secret" })
-        };
-        forgedOriginRequest.Headers.Add("Origin", "http://127.0.0.1:47123");
+        using var forgedOriginRequest = new HttpRequestMessage(HttpMethod.Post, "/api/session/bootstrap");
+        forgedOriginRequest.Headers.Add("Origin", "http://evil.example.com");
         var forgedOrigin = await app.Client.SendAsync(forgedOriginRequest);
 
         Assert.Equal(System.Net.HttpStatusCode.Unauthorized, download.StatusCode);
         Assert.Equal(System.Net.HttpStatusCode.Unauthorized, delete.StatusCode);
-        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, forgedOrigin.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, forgedOrigin.StatusCode);
     }
 
     [Fact]
@@ -812,20 +1024,56 @@ public class ModelEndpointAuthorizationTests
     public async Task BootstrapSecret_IsSingleUseAndNeverReturnedAsSessionToken()
     {
         using var app = new TestCompanion();
-        var bootstrap = app.Factory.Services.GetRequiredService<BootstrapSecretService>();
-        var secret = bootstrap.Create();
-        var response = await app.PostBootstrapAsync(secret);
+        var response = await app.PostBootstrapAsync();
         var responseBody = await response.Content.ReadAsStringAsync();
 
         Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
-        Assert.DoesNotContain(secret, responseBody, StringComparison.Ordinal);
         Assert.DoesNotContain("token", responseBody, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("gpust_session=", app.BootstrapCookie, StringComparison.Ordinal);
         Assert.Contains("HttpOnly", app.BootstrapCookie, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("SameSite=Strict", app.BootstrapCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("gpust_bootstrap=", app.LaunchCookie, StringComparison.Ordinal);
+        Assert.Contains("HttpOnly", app.LaunchCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("SameSite=Strict", app.LaunchCookie, StringComparison.OrdinalIgnoreCase);
 
-        var replay = await app.PostBootstrapAsync(secret);
+        using var anonymousClient = app.Factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = false });
+        anonymousClient.DefaultRequestHeaders.Add("Origin", "http://127.0.0.1:47123");
+        var replay = await anonymousClient.PostAsync("/api/session/bootstrap", content: null);
         Assert.Equal(System.Net.HttpStatusCode.Unauthorized, replay.StatusCode);
+    }
+
+    [Fact]
+    public async Task AuthenticatedMutation_RequiresAllowedOriginAndLocalHost()
+    {
+        using var app = new TestCompanion();
+        await app.AuthorizeAsync();
+
+        using var noOriginClient = app.Factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = false });
+        using var noOriginRequest = new HttpRequestMessage(HttpMethod.Post, "/api/session/revoke");
+        noOriginRequest.Headers.Add("Cookie", app.SessionCookiePair);
+        var noOrigin = await noOriginClient.SendAsync(noOriginRequest);
+
+        using var remoteHostRequest = new HttpRequestMessage(HttpMethod.Get, "/");
+        remoteHostRequest.Headers.Host = "attacker.example";
+        var remoteHost = await app.Client.SendAsync(remoteHostRequest);
+
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, noOrigin.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, remoteHost.StatusCode);
+    }
+
+    [Fact]
+    public async Task PlainLocalHttpClient_CannotBootstrapWithoutBrowserNavigation()
+    {
+        using var app = new TestCompanion();
+        using var localClient = app.Factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = false });
+        localClient.DefaultRequestHeaders.Add("Origin", "http://127.0.0.1:47123");
+
+        var landing = await localClient.GetAsync("/");
+        Assert.False(landing.Headers.TryGetValues("Set-Cookie", out var cookies) &&
+                     cookies.Any(cookie => cookie.StartsWith("gpust_bootstrap=", StringComparison.Ordinal)));
+
+        var bootstrap = await localClient.PostAsync("/api/session/bootstrap", content: null);
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, bootstrap.StatusCode);
     }
 
     private sealed class TestCompanion : IDisposable
@@ -850,27 +1098,35 @@ public class ModelEndpointAuthorizationTests
                     }));
             });
             Client = Factory.CreateClient();
+            Client.DefaultRequestHeaders.Add("Origin", "http://127.0.0.1:47123");
         }
 
         public WebApplicationFactory<Program> Factory { get; }
         public HttpClient Client { get; }
         public string StorageRoot { get; }
         public string BootstrapCookie { get; private set; } = string.Empty;
+        public string LaunchCookie { get; private set; } = string.Empty;
+        public string SessionCookiePair => BootstrapCookie
+            .Split(';', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(value => value.TrimStart().StartsWith("gpust_session=", StringComparison.Ordinal))
+            ?.Trim() ?? string.Empty;
 
         public async Task AuthorizeAsync()
         {
-            var secret = Factory.Services.GetRequiredService<BootstrapSecretService>().Create();
-            var response = await PostBootstrapAsync(secret);
+            var response = await PostBootstrapAsync();
             Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
         }
 
-        public async Task<HttpResponseMessage> PostBootstrapAsync(string secret)
+        public async Task<HttpResponseMessage> PostBootstrapAsync()
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/session/bootstrap")
-            {
-                Content = System.Net.Http.Json.JsonContent.Create(new { secret })
-            };
-            request.Headers.Add("Origin", "http://127.0.0.1:47123");
+            using var landingRequest = new HttpRequestMessage(HttpMethod.Get, "/");
+            landingRequest.Headers.Add("Sec-Fetch-Dest", "document");
+            landingRequest.Headers.Add("Sec-Fetch-Mode", "navigate");
+            landingRequest.Headers.Add("Sec-Fetch-Site", "none");
+            using var landing = await Client.SendAsync(landingRequest);
+            if (landing.Headers.TryGetValues("Set-Cookie", out var launchValues))
+                LaunchCookie = string.Join("; ", launchValues);
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/session/bootstrap");
             var response = await Client.SendAsync(request);
             if (response.Headers.TryGetValues("Set-Cookie", out var values))
                 BootstrapCookie = string.Join("; ", values);

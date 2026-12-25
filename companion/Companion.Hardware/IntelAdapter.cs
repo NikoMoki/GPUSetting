@@ -4,23 +4,16 @@ namespace Companion.Hardware;
 
 /// <summary>
 /// Intel GPU hardware adapter. Detection via WMI. Capabilities reported honestly.
-/// Intel integrated graphics typically expose fewer controls than discrete GPUs.
 /// </summary>
 public class IntelAdapter : IGpuAdapter
 {
     public string ManufacturerName => "Intel";
     public GpuManufacturer Manufacturer => GpuManufacturer.Intel;
 
-    public bool IsAvailable { get; }
-    public string? AvailabilityReason { get; }
+    public bool IsAvailable => DetectAll().Count > 0;
+    public string? AvailabilityReason => IsAvailable ? null : "No Intel graphics controller detected via WMI.";
 
-    public IntelAdapter()
-    {
-        var intelGpus = WmiHelper.Query("Win32_VideoController", "Name LIKE '%Intel%' OR Name LIKE '%UHD%' OR Name LIKE '%Iris%' OR Name LIKE '%Arc%'",
-            "Name", "DriverVersion", "AdapterRAM", "VideoProcessor", "PNPDeviceID");
-        IsAvailable = intelGpus.Count > 0;
-        AvailabilityReason = IsAvailable ? null : "No Intel graphics controller detected via WMI.";
-    }
+    public IntelAdapter() { }
 
     public GpuInfo Detect()
     {
@@ -48,7 +41,7 @@ public class IntelAdapter : IGpuAdapter
                 DriverVersion = driver,
                 PnpDeviceId = pnp,
                 VideoMemoryMb = ram.HasValue ? ram.Value / 1024u / 1024u : null,
-                BusType = name.Contains("Arc", StringComparison.OrdinalIgnoreCase) ? "PCIe / Discrete" : "PCIe / Integrated",
+                BusType = null,
                 Capabilities = new Dictionary<string, bool>
                 {
                     ["core_clock"] = false,
@@ -68,14 +61,13 @@ public class IntelAdapter : IGpuAdapter
     {
         var report = new GpuCapabilityReport { GpuId = gpu.Id };
 
-        // Intel integrated graphics: controls generally read-only / unsupported.
         report.Controls.Add(new ControlCapability
         {
             Id = "core_clock",
             DisplayName = "Core Clock Offset",
             Unit = "MHz",
             State = CapabilityState.Unsupported,
-            ReasonUnavailable = "Core clock offset is not exposed for Intel integrated graphics.",
+            ReasonUnavailable = "No approved Intel GPU control interface is available.",
             IsReadOnly = true
         });
         report.Controls.Add(new ControlCapability
@@ -84,7 +76,7 @@ public class IntelAdapter : IGpuAdapter
             DisplayName = "Memory Clock Offset",
             Unit = "MHz",
             State = CapabilityState.Unsupported,
-            ReasonUnavailable = "Memory clock offset is not exposed for Intel integrated graphics.",
+            ReasonUnavailable = "No approved Intel GPU control interface is available.",
             IsReadOnly = true
         });
         report.Controls.Add(new ControlCapability
@@ -93,7 +85,7 @@ public class IntelAdapter : IGpuAdapter
             DisplayName = "Power Limit",
             Unit = "%",
             State = CapabilityState.Unsupported,
-            ReasonUnavailable = "Power limit control is not exposed for Intel integrated graphics.",
+            ReasonUnavailable = "No approved Intel GPU control interface is available.",
             IsReadOnly = true
         });
         report.Controls.Add(new ControlCapability
@@ -102,7 +94,7 @@ public class IntelAdapter : IGpuAdapter
             DisplayName = "Temperature Limit",
             Unit = "°C",
             State = CapabilityState.Unsupported,
-            ReasonUnavailable = "Temperature limit control is not exposed for Intel integrated graphics.",
+            ReasonUnavailable = "No approved Intel GPU control interface is available.",
             IsReadOnly = true
         });
         report.Controls.Add(new ControlCapability
@@ -111,7 +103,7 @@ public class IntelAdapter : IGpuAdapter
             DisplayName = "Fan Speed",
             Unit = "%",
             State = CapabilityState.Unsupported,
-            ReasonUnavailable = "Fan speed control is not exposed for Intel integrated graphics.",
+            ReasonUnavailable = "No approved Intel GPU control interface is available.",
             IsReadOnly = true
         });
         report.Controls.Add(new ControlCapability
@@ -120,7 +112,7 @@ public class IntelAdapter : IGpuAdapter
             DisplayName = "Voltage",
             Unit = "mV",
             State = CapabilityState.Unsupported,
-            ReasonUnavailable = "Voltage control is not exposed for Intel integrated graphics.",
+            ReasonUnavailable = "No approved Intel GPU control interface is available.",
             IsReadOnly = true
         });
 
@@ -157,7 +149,7 @@ public class IntelAdapter : IGpuAdapter
         result.Message = "No GPU settings are supported on this Intel graphics adapter.";
         foreach (var id in new[] { "core_clock", "memory_clock", "power_limit", "temperature_limit", "fan_speed", "voltage" })
         {
-            result.UnsupportedSettings[id] = "Not supported on Intel integrated graphics.";
+            result.UnsupportedSettings[id] = "No approved Intel GPU control interface is available.";
         }
         return result;
     }

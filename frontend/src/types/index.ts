@@ -3,6 +3,7 @@
 export type Language = 'en' | 'de' | 'ru';
 
 export type GpuManufacturer = 'Unknown' | 'NVIDIA' | 'AMD' | 'Intel';
+export type RendererIdentityStatus = 'VerifiedMatch' | 'PossibleMatch' | 'Mismatch' | 'Unknown';
 
 export type CapabilityState =
   | 'Supported'
@@ -200,6 +201,7 @@ export interface BenchmarkConfiguration {
   resolutionWidth: number;
   resolutionHeight: number;
   durationSeconds: number;
+  warmupSeconds: number;
   renderingOptions: Record<string, unknown>;
   gpuId: string;
 }

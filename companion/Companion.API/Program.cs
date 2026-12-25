@@ -47,6 +47,7 @@ builder.Services.AddSingleton(sp => new GpuProfileService(
 builder.Services.AddSingleton(sp => new GraphicsProfileService(
     sp.GetRequiredService<GraphicsProfileRepository>()));
 builder.Services.AddSingleton<BenchmarkEngine>();
+builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<LocalAccessTokenService>();
 builder.Services.AddSingleton<BootstrapSecretService>();
 builder.Services.AddSingleton<OriginValidator>();
@@ -76,14 +77,17 @@ builder.Services.AddCors(options =>
             "http://127.0.0.1:47123",
             "http://localhost:47123",
             "http://127.0.0.1:5173",
-            "http://localhost:5173")
+            "http://localhost:5173",
+            "https://127.0.0.1:5173",
+            "https://localhost:5173")
             .AllowCredentials()
             .AllowAnyHeader()
             .AllowAnyMethod());
 });
 
 var app = builder.Build();
-var bootstrapSecret = app.Services.GetRequiredService<BootstrapSecretService>().Create();
+var bootstrap = app.Services.GetRequiredService<BootstrapSecretService>();
+bootstrap.Create();
 app.Services.GetRequiredService<ModelStorageService>()
     .MigrateLegacyModels(app.Services.GetRequiredService<ModelRepository>());
 
@@ -99,6 +103,42 @@ var frontendDirectory = frontendDirectories
     .FirstOrDefault(Directory.Exists);
 
 app.UseWebSockets();
+
+// Enforce host/origin checks before static files can short-circuit the pipeline.
+app.Use(async (context, next) =>
+{
+    var host = context.Request.Host.Host.Trim('[', ']').ToLowerInvariant();
+    if (!LocalHostPolicy.IsLocalBindAddress(host))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsync("Forbidden: remote access not allowed.");
+        return;
+    }
+
+    var origin = context.Request.Headers["Origin"].FirstOrDefault();
+    var origins = context.RequestServices.GetRequiredService<OriginValidator>();
+    if (!string.IsNullOrWhiteSpace(origin) && !origins.IsOriginAllowed(origin))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsync("Forbidden: origin not allowed.");
+        return;
+    }
+
+    if (HttpMethods.IsGet(context.Request.Method) &&
+        context.Request.Path == "/" &&
+        context.Request.Headers["Sec-Fetch-Dest"] == "document" &&
+        context.Request.Headers["Sec-Fetch-Mode"] == "navigate" &&
+        context.Request.Headers["Sec-Fetch-Site"] == "none" &&
+        bootstrap.TryGetDeliverySecret(out var secret, out var expiresAt))
+    {
+        var options = BootstrapCookieOptions(context.Request.IsHttps);
+        options.Expires = new DateTimeOffset(expiresAt, TimeSpan.Zero);
+        options.MaxAge = expiresAt - DateTime.UtcNow;
+        context.Response.Cookies.Append("gpust_bootstrap", secret, options);
+    }
+
+    await next();
+});
 
 if (frontendDirectory != null)
 {
@@ -127,15 +167,6 @@ app.Use(async (context, next) =>
     var tokenService = context.RequestServices.GetRequiredService<LocalAccessTokenService>();
     var originValidator = context.RequestServices.GetRequiredService<OriginValidator>();
 
-    // Reject remote host headers.
-    var host = context.Request.Host.Host;
-    if (!LocalHostPolicy.IsLocalBindAddress(host) && host != "localhost")
-    {
-        context.Response.StatusCode = 403;
-        await context.Response.WriteAsync("Forbidden: remote access not allowed.");
-        return;
-    }
-
     var path = context.Request.Path.Value ?? string.Empty;
     if (!path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) && path != "/api")
     {
@@ -146,12 +177,19 @@ app.Use(async (context, next) =>
         && path.Equals("/api/health", StringComparison.OrdinalIgnoreCase);
     var isBootstrap = HttpMethods.IsPost(context.Request.Method)
         && path.Equals("/api/session/bootstrap", StringComparison.OrdinalIgnoreCase);
+    var requiresOrigin = isBootstrap ||
+        HttpMethods.IsPost(context.Request.Method) ||
+        HttpMethods.IsPut(context.Request.Method) ||
+        HttpMethods.IsPatch(context.Request.Method) ||
+        HttpMethods.IsDelete(context.Request.Method) ||
+        context.WebSockets.IsWebSocketRequest;
 
     if (!isHealthCheck && !isBootstrap)
     {
-        if (!string.IsNullOrWhiteSpace(origin) && !originValidator.IsOriginAllowed(origin))
+        if ((requiresOrigin && !originValidator.IsOriginAllowed(origin)) ||
+            (!string.IsNullOrWhiteSpace(origin) && !originValidator.IsOriginAllowed(origin)))
         {
-            context.Response.StatusCode = 403;
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
             await context.Response.WriteAsync("Forbidden: origin not allowed.");
             return;
         }
@@ -177,6 +215,12 @@ app.Use(async (context, next) =>
             });
         }
     }
+    else if (isBootstrap && !originValidator.IsOriginAllowed(origin))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsync("Forbidden: origin not allowed.");
+        return;
+    }
 
     await next();
 });
@@ -185,8 +229,8 @@ app.MapControllers();
 
 app.MapGet("/api/health", () => Results.Ok(new { status = "ok", local = true }));
 
-// A one-time launch secret is required in addition to the browser Origin.
-app.MapPost("/api/session/bootstrap", async (
+// The launch proof is delivered in a short-lived HttpOnly cookie, never in a URL or page script.
+app.MapPost("/api/session/bootstrap", (
     HttpContext context,
     BootstrapSecretService bootstrap,
     LocalAccessTokenService tokens,
@@ -195,8 +239,18 @@ app.MapPost("/api/session/bootstrap", async (
     var origin = context.Request.Headers["Origin"].FirstOrDefault();
     if (!origins.IsOriginAllowed(origin))
         return Results.Json(new { error = "Forbidden: origin not allowed." }, statusCode: StatusCodes.Status403Forbidden);
-    var request = await context.Request.ReadFromJsonAsync<BootstrapRequest>();
-    if (!bootstrap.Consume(request?.Secret))
+
+    var existingToken = context.Request.Cookies["gpust_session"];
+    if (tokens.TryValidateToken(existingToken, out var existingExpiry))
+    {
+        var existingOptions = SessionCookieOptions(context.Request.IsHttps);
+        existingOptions.Expires = new DateTimeOffset(existingExpiry, TimeSpan.Zero);
+        existingOptions.MaxAge = existingExpiry - DateTime.UtcNow;
+        context.Response.Cookies.Append("gpust_session", existingToken!, existingOptions);
+        return Results.Ok(new { expires_at = existingExpiry });
+    }
+
+    if (!bootstrap.Consume(context.Request.Cookies["gpust_bootstrap"]))
         return Results.Json(
             new { error = "The launch authorization is invalid or expired." },
             statusCode: StatusCodes.Status401Unauthorized);
@@ -209,6 +263,7 @@ app.MapPost("/api/session/bootstrap", async (
     cookieOptions.Expires = new DateTimeOffset(expiresAt, TimeSpan.Zero);
     cookieOptions.MaxAge = expiresAt - DateTime.UtcNow;
     context.Response.Cookies.Append("gpust_session", token, cookieOptions);
+    context.Response.Cookies.Delete("gpust_bootstrap", BootstrapCookieOptions(context.Request.IsHttps));
     return Results.Ok(new { expires_at = expiresAt });
 });
 
@@ -297,7 +352,7 @@ app.Lifetime.ApplicationStarted.Register(() =>
     if (!openBrowser || frontendDirectory == null) return;
 
     var browserHost = bindAddress.Contains(':') ? $"[{bindAddress}]" : bindAddress;
-    var launchUri = $"http://{browserHost}:{port}/#bootstrap={Uri.EscapeDataString(bootstrapSecret)}";
+    var launchUri = $"http://{browserHost}:{port}/";
     try
     {
         Process.Start(new ProcessStartInfo(launchUri) { UseShellExecute = true });
@@ -323,6 +378,13 @@ static CookieOptions SessionCookieOptions(bool secure) => new()
     IsEssential = true
 };
 
-public sealed record BootstrapRequest(string? Secret);
+static CookieOptions BootstrapCookieOptions(bool secure) => new()
+{
+    HttpOnly = true,
+    Secure = secure,
+    SameSite = SameSiteMode.Strict,
+    Path = "/api/session/bootstrap",
+    IsEssential = true
+};
 
 public partial class Program { }

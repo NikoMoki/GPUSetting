@@ -13,11 +13,7 @@ import type {
 } from '@/types';
 
 const getBaseUrl = () => {
-  // In production (installed app), the frontend is served by the Companion or
-  // loaded from file:// pointing at the local Companion API. In dev, use Vite proxy.
-  if (typeof window !== 'undefined' && window.location.protocol === 'file:') {
-    return 'http://127.0.0.1:47123';
-  }
+  // Production is same-origin with the Companion; development uses the Vite proxy.
   return '';
 };
 
@@ -189,14 +185,22 @@ export const api = {
     });
   },
   async submitBenchmarkFrames(
-    frames: Array<{ frameTimeMs?: number }>,
+    frames: Array<{ frameTimeMs?: number; isWarmup: boolean }>,
     rendererMetadata: {
       renderWidth: number;
       renderHeight: number;
       devicePixelRatio: number;
+      durationSeconds: number;
       drawCalls: number;
       triangleCount: number;
       modelId: string | null;
+      webGlVersion: string | null;
+      webGlVendor: string | null;
+      webGlRenderer: string | null;
+      unmaskedVendor: string | null;
+      unmaskedRenderer: string | null;
+      rendererIdentityStatus: 'Unknown' | 'PossibleMatch' | 'Mismatch';
+      contextAttributesJson: string;
     }
   ): Promise<any> {
     return request('/api/benchmark/frames', {
@@ -307,14 +311,11 @@ export const api = {
 };
 
 export async function initializeLocalSession(): Promise<void> {
-  const secret = new URLSearchParams(window.location.hash.slice(1)).get('bootstrap');
-  if (!secret) return;
-
-  window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+  if (window.location.protocol === 'file:') {
+    throw new Error('Open GPUSetting from the Companion at http://127.0.0.1:47123/.');
+  }
   const response = await fetch(`${getBaseUrl()}/api/session/bootstrap`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ secret }),
     credentials: 'include',
   });
   if (!response.ok)

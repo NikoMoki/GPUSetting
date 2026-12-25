@@ -10,16 +10,10 @@ public class AmdAdapter : IGpuAdapter
     public string ManufacturerName => "AMD";
     public GpuManufacturer Manufacturer => GpuManufacturer.AMD;
 
-    public bool IsAvailable { get; }
-    public string? AvailabilityReason { get; }
+    public bool IsAvailable => DetectAll().Count > 0;
+    public string? AvailabilityReason => IsAvailable ? null : "No AMD graphics controller detected via WMI.";
 
-    public AmdAdapter()
-    {
-        var amdGpus = WmiHelper.Query("Win32_VideoController", "Name LIKE '%AMD%' OR Name LIKE '%Radeon%' OR Name LIKE '%ATI%'",
-            "Name", "DriverVersion", "AdapterRAM", "VideoProcessor", "PNPDeviceID");
-        IsAvailable = amdGpus.Count > 0;
-        AvailabilityReason = IsAvailable ? null : "No AMD graphics controller detected via WMI.";
-    }
+    public AmdAdapter() { }
 
     public GpuInfo Detect()
     {
@@ -47,7 +41,7 @@ public class AmdAdapter : IGpuAdapter
                 DriverVersion = driver,
                 PnpDeviceId = pnp,
                 VideoMemoryMb = ram.HasValue ? ram.Value / 1024u / 1024u : null,
-                BusType = "PCIe",
+                BusType = null,
                 Capabilities = new Dictionary<string, bool>
                 {
                     ["core_clock"] = false,

@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
+import { Canvas, useFrame, useThree, type RootState } from '@react-three/fiber';
 import { OrbitControls, useGLTF } from '@react-three/drei';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { useLoader } from '@react-three/fiber';
@@ -28,7 +28,13 @@ import { ErrorState } from '@/components/ui/error';
 import { Loading } from '@/components/ui/loading';
 import { api } from '@/services/api';
 import { GRAPHICS_OPTIONS, type QualityPreset } from '@/constants';
-import type { BenchmarkConfiguration, BenchmarkResult, GpuInfo, ModelInfo } from '@/types';
+import type {
+  BenchmarkConfiguration,
+  BenchmarkResult,
+  GpuInfo,
+  ModelInfo,
+  RendererIdentityStatus,
+} from '@/types';
 import { cn } from '@/lib/utils';
 
 export function TestingPage() {
@@ -537,21 +543,26 @@ function BenchmarkCaptureViewport({
   model,
   modelId,
   durationSeconds,
+  warmupSeconds,
+  gpu,
   quality,
   resolution,
   options,
   onComplete,
   onRenderError,
+  onIdentityStatus,
 }: {
   mode: 'Standard' | 'Custom';
   model: ModelInfo | null;
   modelId: string | null;
   durationSeconds: number;
+  warmupSeconds: number;
+  gpu: GpuInfo | null;
   quality: QualityPreset;
   resolution: { width: number; height: number };
   options: Record<string, boolean>;
   onComplete: (
-    frames: Array<{ frameTimeMs: number }>,
+    frames: Array<{ frameTimeMs: number; isWarmup: boolean }>,
     metadata: {
       renderWidth: number;
       renderHeight: number;
@@ -560,61 +571,186 @@ function BenchmarkCaptureViewport({
       drawCalls: number;
       triangleCount: number;
       modelId: string | null;
+      webGlVersion: string | null;
+      webGlVendor: string | null;
+      webGlRenderer: string | null;
+      unmaskedVendor: string | null;
+      unmaskedRenderer: string | null;
+      rendererIdentityStatus: 'Unknown' | 'PossibleMatch' | 'Mismatch';
+      contextAttributesJson: string;
     }
   ) => void;
   onRenderError: (error: Error) => void;
+  onIdentityStatus: (status: RendererIdentityStatus) => void;
 }) {
-  const framesRef = useRef<Array<{ frameTimeMs: number }>>([]);
+  const framesRef = useRef<Array<{ frameTimeMs: number; isWarmup: boolean }>>([]);
   const completedRef = useRef(false);
   const previousFrameTimeRef = useRef<number | null>(null);
   const startTimeRef = useRef<number | null>(null);
+  const measurementStartRef = useRef<number | null>(null);
+  const reportIdentity = useCallback((state: RootState) => {
+    const gl = state.gl.getContext();
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info') as {
+      UNMASKED_VENDOR_WEBGL: number;
+      UNMASKED_RENDERER_WEBGL: number;
+    } | null;
+    const unmaskedVendor = debugInfo
+      ? gl.getParameter(debugInfo.UNMASKED_VENDOR_WEBGL) as string
+      : null;
+    const unmaskedRenderer = debugInfo
+      ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) as string
+      : null;
+    onIdentityStatus(getRendererIdentityStatus(gpu, unmaskedVendor, unmaskedRenderer));
+  }, [gpu, onIdentityStatus]);
 
   const Capture = () => {
+    const state = useThree();
+    useEffect(() => {
+      const canvas = state.gl.domElement;
+      const handleContextLost = (event: Event) => {
+        event.preventDefault();
+        if (completedRef.current) return;
+        completedRef.current = true;
+        onRenderError(new Error(t('testing.renderer_context_lost')));
+      };
+      canvas.addEventListener('webglcontextlost', handleContextLost, false);
+      return () => canvas.removeEventListener('webglcontextlost', handleContextLost, false);
+    }, [state.gl, onRenderError]);
+
     useFrame((state) => {
       if (completedRef.current) return;
       const now = performance.now();
       const startTime = startTimeRef.current ?? now;
       if (startTimeRef.current === null) startTimeRef.current = startTime;
+      if (state.gl.domElement.width !== resolution.width ||
+          state.gl.domElement.height !== resolution.height ||
+          state.gl.getPixelRatio() !== 1) {
+        completedRef.current = true;
+        onRenderError(new Error(t('testing.renderer_resolution_mismatch')));
+        return;
+      }
+
       const previous = previousFrameTimeRef.current;
-      if (previous !== null && now > previous) {
-        framesRef.current.push({ frameTimeMs: now - previous });
+      const warmupComplete = now - startTime >= warmupSeconds * 1000;
+      if (previous !== null && now > previous && !warmupComplete) {
+        framesRef.current.push({ frameTimeMs: now - previous, isWarmup: true });
       }
       previousFrameTimeRef.current = now;
 
-      if (now - startTime >= durationSeconds * 1000) {
+      if (!warmupComplete) return;
+
+      if (measurementStartRef.current === null) {
+        measurementStartRef.current = now;
+        reportIdentity(state);
+        return;
+      }
+      if (previous !== null && now > previous) {
+        framesRef.current.push({ frameTimeMs: now - previous, isWarmup: false });
+      }
+
+      const measurementDurationSeconds = (now - measurementStartRef.current) / 1000;
+      if (measurementDurationSeconds >= durationSeconds) {
         completedRef.current = true;
+        const context = state.gl.getContext();
+        const debugInfo = context.getExtension('WEBGL_debug_renderer_info') as {
+          UNMASKED_VENDOR_WEBGL: number;
+          UNMASKED_RENDERER_WEBGL: number;
+        } | null;
+        const unmaskedVendor = debugInfo
+          ? context.getParameter(debugInfo.UNMASKED_VENDOR_WEBGL) as string
+          : null;
+        const unmaskedRenderer = debugInfo
+          ? context.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) as string
+          : null;
         onComplete(framesRef.current.slice(), {
           renderWidth: state.gl.domElement.width,
           renderHeight: state.gl.domElement.height,
           devicePixelRatio: state.gl.getPixelRatio(),
-          durationSeconds: (now - startTime) / 1000,
+          durationSeconds: measurementDurationSeconds,
           drawCalls: state.gl.info.render.calls,
           triangleCount: state.gl.info.render.triangles,
           modelId,
+          webGlVersion: context.getParameter(context.VERSION) as string,
+          webGlVendor: context.getParameter(context.VENDOR) as string,
+          webGlRenderer: context.getParameter(context.RENDERER) as string,
+          unmaskedVendor,
+          unmaskedRenderer,
+          rendererIdentityStatus: getRendererIdentityStatus(gpu, unmaskedVendor, unmaskedRenderer),
+          contextAttributesJson: JSON.stringify(state.gl.getContextAttributes() ?? {}),
         });
       }
     });
     return null;
   };
 
+  const scale = Math.min(420 / resolution.width, 280 / resolution.height, 1);
   return (
     <BenchmarkViewportErrorBoundary onError={onRenderError}>
-      <Canvas
-        camera={{ position: [3, 2, 5], fov: 50 }}
-        gl={{ antialias: options.aa ?? (quality === 'High' || quality === 'Ultra') }}
-        shadows={options.shadows ?? (quality === 'High' || quality === 'Ultra')}
-        dpr={mode === 'Standard' ? 1 : quality === 'Low' ? 0.75 : quality === 'Ultra' ? 1.5 : 1}
-        style={{ width: `${resolution.width}px`, height: `${resolution.height}px`, maxWidth: '100%', maxHeight: '100%' }}
-      >
-        <color attach="background" args={['#18181b']} />
-        <ambientLight intensity={0.6} />
-        <directionalLight position={[5, 8, 5]} intensity={1.2} castShadow={options.shadows ?? true} />
-        {mode === 'Standard' ? <StandardBenchmarkScene /> : <BenchmarkModel model={model} textures={options.textures ?? true} />}
-        <gridHelper args={[20, 20, '#52525b', '#27272a']} />
-        <Capture />
-      </Canvas>
+      <div className="h-[300px] w-full overflow-hidden rounded-lg bg-zinc-900">
+        <div
+          style={{
+            width: `${resolution.width}px`,
+            height: `${resolution.height}px`,
+            transform: `scale(${scale})`,
+            transformOrigin: 'top left',
+          }}
+        >
+          <Canvas
+            camera={{ position: [3, 2, 5], fov: 50 }}
+            gl={{
+              antialias: options.aa ?? (quality === 'High' || quality === 'Ultra'),
+              powerPreference: 'high-performance',
+            }}
+            shadows={options.shadows ?? (quality === 'High' || quality === 'Ultra')}
+            dpr={1}
+            style={{ width: '100%', height: '100%' }}
+          >
+            <color attach="background" args={['#18181b']} />
+            <ambientLight intensity={0.6} />
+            <directionalLight position={[5, 8, 5]} intensity={1.2} castShadow={options.shadows ?? true} />
+            {mode === 'Standard' ? <StandardBenchmarkScene /> : <BenchmarkModel model={model} textures={options.textures ?? true} />}
+            <gridHelper args={[20, 20, '#52525b', '#27272a']} />
+            <Capture />
+          </Canvas>
+        </div>
+      </div>
     </BenchmarkViewportErrorBoundary>
   );
+}
+
+function getRendererIdentityStatus(
+  gpu: GpuInfo | null,
+  vendor: string | null,
+  renderer: string | null
+): Exclude<RendererIdentityStatus, 'VerifiedMatch'> {
+  if (!gpu) return 'Unknown';
+  if (!vendor && !renderer) return 'Unknown';
+  const reported = `${vendor ?? ''} ${renderer ?? ''}`.toLowerCase();
+  const vendors: Record<GpuInfo['manufacturer'], string[]> = {
+    NVIDIA: ['nvidia', 'geforce', 'quadro'],
+    AMD: ['amd', 'ati', 'radeon'],
+    Intel: ['intel', 'arc'],
+    Unknown: [],
+  };
+  const selectedTerms = vendors[gpu.manufacturer];
+  const selectedVendorReported = selectedTerms.some((term) => reported.includes(term));
+  const anotherVendorReported = Object.entries(vendors)
+    .filter(([manufacturer]) => manufacturer !== gpu.manufacturer && manufacturer !== 'Unknown')
+    .some(([, terms]) => terms.some((term) => reported.includes(term)));
+  if (selectedVendorReported) return 'PossibleMatch';
+  if (anotherVendorReported) return 'Mismatch';
+  return 'Unknown';
+}
+
+function rendererIdentityTranslationKey(status?: string): string {
+  const key = status === 'VerifiedMatch'
+    ? 'verified_match'
+    : status === 'PossibleMatch'
+      ? 'possible_match'
+      : status === 'Mismatch'
+        ? 'mismatch'
+        : 'unknown';
+  return `testing.renderer_identity_${key}`;
 }
 
 class BenchmarkViewportErrorBoundary extends Component<
@@ -757,10 +893,12 @@ function BenchmarkSection({
   const [result, setResult] = useState<BenchmarkResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [duration, setDuration] = useState(60);
+  const [warmup, setWarmup] = useState(5);
   const [measuring, setMeasuring] = useState(false);
   const [benchmarkMode, setBenchmarkMode] = useState<'Standard' | 'Custom'>('Custom');
   const [gpus, setGpus] = useState<GpuInfo[]>([]);
   const [selectedGpuId, setSelectedGpuId] = useState('');
+  const [rendererIdentityStatus, setRendererIdentityStatus] = useState<RendererIdentityStatus>('Unknown');
   const activeRunRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -821,6 +959,7 @@ function BenchmarkSection({
         resolutionWidth: benchmarkMode === 'Standard' ? 1920 : resolution.width,
         resolutionHeight: benchmarkMode === 'Standard' ? 1080 : resolution.height,
         durationSeconds: benchmarkMode === 'Standard' ? 60 : duration,
+        warmupSeconds: benchmarkMode === 'Standard' ? 5 : warmup,
         renderingOptions: benchmarkMode === 'Standard'
           ? { textures: true, shadows: true, aa: true }
           : {
@@ -846,7 +985,7 @@ function BenchmarkSection({
   };
 
   const handleMeasured = async (
-    frames: Array<{ frameTimeMs: number }>,
+    frames: Array<{ frameTimeMs: number; isWarmup: boolean }>,
     rendererMetadata: {
       renderWidth: number;
       renderHeight: number;
@@ -855,6 +994,13 @@ function BenchmarkSection({
       drawCalls: number;
       triangleCount: number;
       modelId: string | null;
+      webGlVersion: string | null;
+      webGlVendor: string | null;
+      webGlRenderer: string | null;
+      unmaskedVendor: string | null;
+      unmaskedRenderer: string | null;
+      rendererIdentityStatus: 'Unknown' | 'PossibleMatch' | 'Mismatch';
+      contextAttributesJson: string;
     }
   ) => {
     try {
@@ -898,6 +1044,8 @@ function BenchmarkSection({
     }
   };
 
+  const selectedGpu = gpus.find((gpu) => gpu.id === selectedGpuId) ?? null;
+
   return (
     <div className="grid gap-6">
       <div className="lg:col-span-2">
@@ -906,7 +1054,7 @@ function BenchmarkSection({
             <CardTitle>{t('testing.benchmark')}</CardTitle>
             <CardDescription>{t('testing.benchmark_desc')}</CardDescription>
           </CardHeader>
-          <CardContent className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+          <CardContent className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
             <div>
               <div className="text-xs text-muted-foreground mb-1">{t('testing.benchmark_mode')}</div>
               <select
@@ -924,7 +1072,27 @@ function BenchmarkSection({
               <input
                 type="number"
                 value={duration}
-                onChange={(e) => setDuration(Math.max(10, Number(e.target.value || 10)))}
+                min={1}
+                max={3600}
+                onChange={(e) => {
+                  const value = Number(e.target.value || 1);
+                  if (Number.isFinite(value)) setDuration(Math.min(3600, Math.max(1, value)));
+                }}
+                className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                disabled={running || benchmarkMode === 'Standard'}
+              />
+            </div>
+            <div>
+              <div className="text-xs text-muted-foreground mb-1">{t('testing.warmup_seconds')}</div>
+              <input
+                type="number"
+                value={warmup}
+                min={0}
+                max={120}
+                onChange={(e) => {
+                  const value = Number(e.target.value || 0);
+                  if (Number.isFinite(value)) setWarmup(Math.min(120, Math.max(0, value)));
+                }}
                 className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
                 disabled={running || benchmarkMode === 'Standard'}
               />
@@ -970,21 +1138,32 @@ function BenchmarkSection({
                 {t('testing.renderer_cadence_note')}
               </CardDescription>
             </CardHeader>
-            <CardContent className="h-[420px] p-0 overflow-hidden">
+            <CardContent className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="text-muted-foreground">{t('testing.renderer_identity')}:</span>
+                <Badge variant={rendererIdentityStatus === 'Mismatch' ? 'destructive' : 'secondary'}>
+                  {t(rendererIdentityTranslationKey(rendererIdentityStatus))}
+                </Badge>
+                {selectedGpu && <span className="text-muted-foreground">{selectedGpu.model}</span>}
+              </div>
               <BenchmarkCaptureViewport
                 mode={benchmarkMode}
                 model={benchmarkMode === 'Custom' ? models.find((m) => m.id === selectedModel) ?? null : null}
                 modelId={benchmarkMode === 'Custom' ? selectedModel : null}
                 durationSeconds={benchmarkMode === 'Standard' ? 60 : duration}
+                warmupSeconds={benchmarkMode === 'Standard' ? 5 : warmup}
+                gpu={selectedGpu}
                 quality={benchmarkMode === 'Standard' ? 'High' : quality}
                 resolution={benchmarkMode === 'Standard' ? { width: 1920, height: 1080 } : resolution}
                 options={benchmarkMode === 'Standard' ? { textures: true, shadows: true, aa: true } : options}
                 onComplete={handleMeasured}
+                onIdentityStatus={setRendererIdentityStatus}
                 onRenderError={(renderError) => {
                   setError(renderError.message || t('testing.renderer_failed'));
                   void handleCancel();
                 }}
               />
+              <p className="text-xs text-muted-foreground">{t('testing.renderer_identity_limit')}</p>
             </CardContent>
           </Card>
         )}
@@ -1028,8 +1207,22 @@ function BenchmarkSection({
                   <span className="font-mono">{result.durationSeconds.toFixed(2)} s</span>
                 </div>
                 <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">{t('benchmark.frame_time_p50')}</span>
+                  <span className="font-mono">{result.configurationSnapshot.frame_time_p50_ms ?? t('benchmark.unavailable')} ms</span>
+                </div>
+                <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">{t('benchmark.frame_time_p95')}</span>
                   <span className="font-mono">{result.configurationSnapshot.frame_time_p95_ms ?? t('benchmark.unavailable')} ms</span>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">{t('benchmark.frame_time_p99')}</span>
+                  <span className="font-mono">{result.configurationSnapshot.frame_time_p99_ms ?? t('benchmark.unavailable')} ms</span>
+                </div>
+                <div className="space-y-1 border-t pt-3 text-xs">
+                  <div className="text-muted-foreground">{t('testing.renderer_identity')}</div>
+                  <div>{t(rendererIdentityTranslationKey(result.configurationSnapshot.renderer_identity_status))}</div>
+                  <div className="break-words font-mono">{result.configurationSnapshot.webgl_unmasked_renderer || result.configurationSnapshot.webgl_renderer || t('benchmark.unavailable')}</div>
+                  <div className="text-muted-foreground">{t('testing.telemetry_adapter_note')}</div>
                 </div>
                 <Button variant="outline" onClick={() => setTab('library')} className="w-full mt-3">
                   View results

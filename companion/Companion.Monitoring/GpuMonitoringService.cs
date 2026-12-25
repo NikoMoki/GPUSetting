@@ -31,7 +31,7 @@ public class GpuMonitoringService : IDisposable
             foreach (var gpu in _adapterManager.DetectAll())
             {
                 var adapter = _adapterManager.GetAdapterForGpu(gpu);
-                if (adapter == null || !adapter.IsAvailable) continue;
+                if (adapter == null) continue;
 
                 try
                 {

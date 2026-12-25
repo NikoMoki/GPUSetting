@@ -78,7 +78,7 @@ routes from the same loopback origin.
 ## 4. Run the application (development)
 
 Build the frontend first so the Companion can open its local UI with a
-one-time browser bootstrap:
+one-time browser bootstrap cookie:
 
 ```powershell
 npm run build --prefix frontend
@@ -86,7 +86,9 @@ $env:Companion__OpenBrowser = "true"
 dotnet run --project companion/Companion.API/Companion.API.csproj
 ```
 
-The Companion launches the local UI and establishes the browser session.
+The Companion launches the local UI without credentials in the URL. Its
+short-lived launch proof is delivered in an HttpOnly cookie during a
+top-level browser navigation and exchanged for the API session.
 To use Vite hot reload after that, keep the same browser session and open the
 Vite server on the same loopback host:
 
@@ -94,8 +96,9 @@ Vite server on the same loopback host:
 npm run dev --prefix frontend -- --host 127.0.0.1
 ```
 
-Navigate to `http://127.0.0.1:5173`; Vite proxies `/api` to the Companion.
-Opening Vite directly in a fresh browser session will not authorize it.
+Navigate to `http://127.0.0.1:5173` in the opened browser; Vite proxies `/api`
+to the Companion. Opening Vite directly in a fresh browser session will not
+authorize it.
 
 ## 5. Build the Windows installer (Inno Setup)
 
@@ -117,9 +120,18 @@ Output: `installer/output/GPUSetting-Setup-1.0.0.exe`
   only. It is never presented to the user as real hardware.
 - SQLite is used for profiles, graphics profiles, benchmark results, models and
   app settings.
-- The benchmark records browser renderer frame intervals, actual drawing-buffer
-  dimensions and available GPU telemetry. Frame intervals are not direct GPU
-  execution-time measurements.
-- The browser bootstrap is one-use and short-lived; it is exchanged for an
-  HttpOnly, SameSite cookie. This protects the local API from hostile web
-  origins, not from a process already running as the same Windows user.
+- Standard benchmarks use a 1920×1080 drawing buffer, five seconds of warm-up
+  and 60 seconds of measurement. Custom runs use their requested resolution and
+  configurable warm-up; warm-up frames are excluded. Frame intervals and
+  P50/P95/P99 describe browser rendering cadence, not direct GPU execution time.
+- WebGL renderer strings, context attributes and optional unmasked debug strings
+  are recorded. They can suggest a GPU-vendor match but cannot verify the
+  physical adapter; telemetry remains associated with the selected WMI GPU.
+- The API validates loopback Host values and allowed Origins and requires Origin
+  for mutations and WebSocket handshakes. Its bootstrap proof is cookie-only,
+  short-lived and one-use, never part of a URL. Same-user local processes remain
+  outside this security boundary.
+- Model path and reparse-point checks protect against untrusted paths, but are
+  path-based rather than handle-anchored. A same-user process can race a check
+  and subsequent filesystem operation; do not treat this as race-proof
+  containment.

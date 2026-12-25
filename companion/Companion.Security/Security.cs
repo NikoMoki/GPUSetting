@@ -51,8 +51,8 @@ public class OriginValidator
 
 /// <summary>
 /// Short-lived access tokens for the local Companion API. Tokens are issued to
-/// the local frontend after a local handshake and validated on each control
-/// request. This prevents unauthorized local processes from issuing GPU commands.
+/// the local frontend after a browser bootstrap and validated on each API
+/// request. This is not an isolation boundary against same-user local processes.
 /// </summary>
 public class LocalAccessTokenService
 {
@@ -60,11 +60,17 @@ public class LocalAccessTokenService
     private static readonly TimeSpan MaximumLifetime = TimeSpan.FromHours(8);
     private readonly Dictionary<string, Session> _tokens = new(StringComparer.Ordinal);
     private readonly object _lock = new();
+    private readonly TimeProvider _timeProvider;
+
+    public LocalAccessTokenService(TimeProvider? timeProvider = null)
+    {
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
 
     public string IssueToken()
     {
         var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        var now = DateTime.UtcNow;
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
         lock (_lock)
         {
             RemoveExpired(now);
@@ -95,7 +101,7 @@ public class LocalAccessTokenService
             }
             if (matchedToken == null || matchedSession == null) return false;
 
-            var now = DateTime.UtcNow;
+            var now = _timeProvider.GetUtcNow().UtcDateTime;
             if (now >= matchedSession.ExpiresAt || now >= matchedSession.MaximumExpiresAt)
             {
                 _tokens.Remove(matchedToken);
@@ -117,7 +123,7 @@ public class LocalAccessTokenService
     public void CleanupExpired()
     {
         lock (_lock)
-            RemoveExpired(DateTime.UtcNow);
+            RemoveExpired(_timeProvider.GetUtcNow().UtcDateTime);
     }
 
     private void RemoveExpired(DateTime now)
@@ -135,15 +141,21 @@ public class LocalAccessTokenService
 }
 
 /// <summary>
-/// Single-use, short-lived bootstrap proof passed only to the browser opened by
-/// the Companion. Origin validation is still required but is not authentication.
+/// Single-use, short-lived bootstrap proof delivered to a browser navigation.
+/// Origin validation is still required but is not authentication.
 /// </summary>
 public sealed class BootstrapSecretService
 {
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(2);
     private readonly object _lock = new();
+    private readonly TimeProvider _timeProvider;
     private string? _secret;
     private DateTime _expiresAt;
+
+    public BootstrapSecretService(TimeProvider? timeProvider = null)
+    {
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
 
     public string Create()
     {
@@ -154,9 +166,27 @@ public sealed class BootstrapSecretService
         lock (_lock)
         {
             _secret = secret;
-            _expiresAt = DateTime.UtcNow.Add(Lifetime);
+            _expiresAt = _timeProvider.GetUtcNow().UtcDateTime.Add(Lifetime);
         }
         return secret;
+    }
+
+    public bool TryGetDeliverySecret(out string secret, out DateTime expiresAt)
+    {
+        lock (_lock)
+        {
+            if (_secret == null || _timeProvider.GetUtcNow().UtcDateTime >= _expiresAt)
+            {
+                _secret = null;
+                secret = string.Empty;
+                expiresAt = default;
+                return false;
+            }
+
+            secret = _secret;
+            expiresAt = _expiresAt;
+            return true;
+        }
     }
 
     public bool Consume(string? secret)
@@ -165,7 +195,7 @@ public sealed class BootstrapSecretService
         var supplied = Encoding.UTF8.GetBytes(secret);
         lock (_lock)
         {
-            if (_secret == null || DateTime.UtcNow >= _expiresAt)
+            if (_secret == null || _timeProvider.GetUtcNow().UtcDateTime >= _expiresAt)
             {
                 _secret = null;
                 return false;

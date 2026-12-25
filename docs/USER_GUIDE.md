@@ -94,19 +94,30 @@ Use "Back to Settings" to return and adjust settings, then update the preview.
 ### Benchmark
 
 Benchmark is completely separate from Preview. Standard uses a fixed built-in
-scene and 60-second duration. Custom measures a selected imported model with
-the configured duration, quality, resolution and supported renderer options.
+scene, a 1920×1080 drawing buffer, a five-second warm-up and a 60-second
+measurement. Custom measures a selected imported model with the configured
+duration, quality, resolution, warm-up and supported renderer options. Warm-up
+frames are excluded; the run is rejected if the actual drawing buffer does not
+match the requested size.
 FPS and frame-time statistics are calculated from browser renderer frame
 intervals: they describe application rendering cadence and are **not** direct
-GPU execution-time measurements. The actual WebGL drawing-buffer resolution,
-pixel ratio, draw calls and triangle count are recorded. GPU telemetry is
-included only when the selected GPU's real hardware interface provides it;
-otherwise it remains unavailable.
+GPU execution-time measurements. Average/minimum/maximum FPS and frame-time
+P50/P95/P99, actual drawing-buffer resolution, pixel ratio, draw calls and
+triangle count are recorded.
+
+The result includes standard WebGL vendor/renderer/version values and context
+attributes. If the browser exposes `WEBGL_debug_renderer_info`, its unmasked
+renderer strings are also recorded. The renderer-to-selected-GPU status is
+`Possible match`, `Mismatch` or `Unknown`; a WebGL string cannot prove which
+physical adapter was used, so GPU identity is never reported as verified.
+Hardware telemetry is sampled from the selected WMI GPU only when its real
+hardware interface provides it; the browser may render on a different adapter.
+Unsupported telemetry remains unavailable.
 
 After completion, a result is stored with the GPU, scene, actual renderer
 configuration, measured resolution, frame-time statistics and any available
 telemetry. Comparisons show warnings when scene, renderer settings, resolution,
-pixel ratio or GPU differ.
+pixel ratio, warm-up duration, driver, renderer identity or GPU differ.
 
 ### Importing model dependencies
 
@@ -133,19 +144,29 @@ presented as directly equivalent.
 
 ## Local session and safety
 
-The Companion opens the local UI with a one-time bootstrap value in the URL
-fragment. The page removes the fragment before exchanging it for a
-`HttpOnly`, `SameSite=Strict` session cookie. The bootstrap expires after two
-minutes and can only be used once. Sessions expire after 30 minutes of
+The Companion opens the local UI without credentials in its URL. A
+short-lived, one-use bootstrap proof is delivered only to a top-level browser
+navigation in an `HttpOnly`, `SameSite=Strict` cookie and exchanged for a local
+session cookie. Sessions expire after 30 minutes of
 inactivity and no later than eight hours; restarting the Companion requires
 authorizing the browser again. Session tokens are not stored in browser
 JavaScript storage or placed in WebSocket URLs.
+Use the Companion-served UI (or Vite in the already authorized browser);
+opening the built files directly with `file://` is not supported.
+
+The Companion rejects non-loopback Host values and disallowed Origins, and
+requires an allowed Origin for state-changing API requests and WebSocket
+connections. Cookies are `Secure` when HTTPS is used; the default local
+Companion listener is HTTP on loopback, where browsers would reject a Secure
+cookie.
 
 Model files are stored in per-model directories. API model updates cannot set
 physical paths, and file/resource routes only resolve relative to the selected
 model's storage. This protects against hostile web origins and untrusted model
-paths, but is not a boundary against another process running with the same
-Windows user's privileges or a compromised Companion/browser process.
+paths, but path/reparse-point checks are not atomic with later filesystem
+operations. A malicious process running as the same Windows user could race
+those checks; this is not a boundary against same-user processes or a
+compromised Companion/browser process.
 
 Hardware settings are applied only when a real adapter reports the relevant
 capability as supported and the adapter confirms the operation. This release

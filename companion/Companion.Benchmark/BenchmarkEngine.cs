@@ -19,6 +19,7 @@ public class BenchmarkConfiguration
     public int ResolutionWidth { get; set; } = 1920;
     public int ResolutionHeight { get; set; } = 1080;
     public double DurationSeconds { get; set; } = 60;
+    public double WarmupSeconds { get; set; } = 5;
     public IDictionary<string, object> RenderingOptions { get; set; } = new Dictionary<string, object>();
     public string GpuId { get; set; } = string.Empty;
 }
@@ -37,6 +38,25 @@ public class BenchmarkRunResult
 public class BenchmarkFrameSample
 {
     public double? FrameTimeMs { get; set; }
+    public bool IsWarmup { get; set; }
+}
+
+public sealed class BenchmarkRendererMetadata
+{
+    public int RenderWidth { get; set; }
+    public int RenderHeight { get; set; }
+    public double DevicePixelRatio { get; set; }
+    public double DurationSeconds { get; set; }
+    public int DrawCalls { get; set; }
+    public int TriangleCount { get; set; }
+    public string? ModelId { get; set; }
+    public string? WebGlVersion { get; set; }
+    public string? WebGlVendor { get; set; }
+    public string? WebGlRenderer { get; set; }
+    public string? UnmaskedVendor { get; set; }
+    public string? UnmaskedRenderer { get; set; }
+    public string RendererIdentityStatus { get; set; } = "Unknown";
+    public string ContextAttributesJson { get; set; } = "{}";
 }
 
 /// <summary>
@@ -53,12 +73,17 @@ public class BenchmarkEngine : IDisposable
     private readonly List<double> _fpsSamples = new();
     private readonly List<double> _frameTimeSamples = new();
     private bool _rendererMetadataReceived;
+    private bool _disposed;
+    private Action<HardwareTelemetry>? _telemetryHandler;
     private double? _rendererDurationSeconds;
 
     public event Action<BenchmarkTelemetrySample>? SampleCollected;
     public event Action<BenchmarkRunResult>? Completed;
 
-    public BenchmarkRunDescriptor? CurrentRun => _current;
+    public BenchmarkRunDescriptor? CurrentRun
+    {
+        get { lock (_lock) return _current; }
+    }
 
     public BenchmarkEngine(GpuMonitoringService monitoring, BenchmarkRepository repository, GpuAdapterManager adapterManager)
     {
@@ -67,7 +92,10 @@ public class BenchmarkEngine : IDisposable
         _adapterManager = adapterManager;
     }
 
-    public bool IsRunning => _current != null;
+    public bool IsRunning
+    {
+        get { lock (_lock) return _current != null; }
+    }
 
     /// <summary>
     /// Starts a renderer benchmark. Frame intervals are not GPU execution times.
@@ -84,6 +112,7 @@ public class BenchmarkEngine : IDisposable
             config.ResolutionWidth = 1920;
             config.ResolutionHeight = 1080;
             config.DurationSeconds = 60;
+            config.WarmupSeconds = 5;
             config.RenderingOptions = new Dictionary<string, object>
             {
                 ["textures"] = true,
@@ -97,8 +126,12 @@ public class BenchmarkEngine : IDisposable
                 config.ModelId.Length != 32 ||
                 config.ModelId.Any(character => !Uri.IsHexDigit(character)))
                 throw new ArgumentException("A valid model is required for a custom renderer benchmark.");
-            if (config.DurationSeconds < 1 || config.DurationSeconds > 3600)
+            if (!double.IsFinite(config.DurationSeconds) ||
+                config.DurationSeconds < 1 ||
+                config.DurationSeconds > 3600)
                 throw new ArgumentException("Benchmark duration must be between 1 and 3600 seconds.");
+            if (!double.IsFinite(config.WarmupSeconds) || config.WarmupSeconds < 0 || config.WarmupSeconds > 120)
+                throw new ArgumentException("Benchmark warm-up must be between 0 and 120 seconds.");
             if (config.ResolutionWidth < 640 || config.ResolutionHeight < 480)
                 throw new ArgumentException("Benchmark resolution is too small.");
             if (config.ResolutionWidth > 7680 || config.ResolutionHeight > 4320)
@@ -109,8 +142,10 @@ public class BenchmarkEngine : IDisposable
         if (string.IsNullOrWhiteSpace(config.SceneId))
             throw new ArgumentException("A benchmark scene is required.");
 
+        BenchmarkResult startedResult;
         lock (_lock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_current != null)
                 throw new InvalidOperationException("A benchmark is already running.");
 
@@ -134,6 +169,7 @@ public class BenchmarkEngine : IDisposable
                     ["scene"] = config.SceneId,
                     ["quality"] = config.QualityPreset,
                     ["requested_resolution"] = $"{config.ResolutionWidth}x{config.ResolutionHeight}",
+                    ["warmup_seconds"] = config.WarmupSeconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
                     ["mode"] = config.Mode.ToString(),
                     ["measurement_category"] = "Renderer",
                     ["model_id"] = config.ModelId ?? string.Empty,
@@ -143,6 +179,7 @@ public class BenchmarkEngine : IDisposable
                     ["rendering_options"] = System.Text.Json.JsonSerializer.Serialize(config.RenderingOptions)
                 }
             };
+            startedResult = result;
 
             _current = new BenchmarkRunDescriptor(config, result, gpu);
             _samples.Clear();
@@ -150,50 +187,42 @@ public class BenchmarkEngine : IDisposable
             _frameTimeSamples.Clear();
             _rendererMetadataReceived = false;
             _rendererDurationSeconds = null;
+            var runId = result.Id;
+            _telemetryHandler = telemetry => OnTelemetry(runId, telemetry);
+            _monitoring.TelemetryReceived += _telemetryHandler;
         }
 
-        SubscribeToTelemetry();
-        return new BenchmarkRunResult { Result = GetCurrentResultLocked(), Samples = new(), Success = true };
+        return new BenchmarkRunResult { Result = startedResult, Samples = new(), Success = true };
     }
 
-    public void AddFrameSamples(IEnumerable<BenchmarkFrameSample> frameSamples)
+    public void SubmitRendererMeasurement(
+        IEnumerable<BenchmarkFrameSample?>? frameSamples,
+        BenchmarkRendererMetadata? metadata)
     {
-        lock (_lock)
+        if (metadata == null)
+            throw new ArgumentException("Actual renderer metadata is required.", nameof(metadata));
+        if (frameSamples == null)
+            throw new ArgumentException("Renderer frame samples are required.", nameof(frameSamples));
+
+        var suppliedSamples = frameSamples.ToArray();
+        if (suppliedSamples.Length == 0 || suppliedSamples.Length > 500_000)
+            throw new ArgumentException("The renderer frame sample count is invalid.", nameof(frameSamples));
+
+        var measuredFrameTimes = new List<double>(suppliedSamples.Length);
+        foreach (var frame in suppliedSamples)
         {
-            if (_current == null)
-                throw new InvalidOperationException("No benchmark is running.");
-
-            foreach (var frame in frameSamples)
-            {
-                if (frame.FrameTimeMs.HasValue && frame.FrameTimeMs.Value > 0 &&
-                    frame.FrameTimeMs.Value <= 60000 && double.IsFinite(frame.FrameTimeMs.Value))
-                {
-                    _frameTimeSamples.Add(frame.FrameTimeMs.Value);
-                    var fps = 1000.0 / frame.FrameTimeMs.Value;
-                    if (fps <= 10000 && double.IsFinite(fps))
-                        _fpsSamples.Add(fps);
-                }
-            }
+            if (frame?.FrameTimeMs is not double frameTime ||
+                !double.IsFinite(frameTime) ||
+                frameTime < 0.1 ||
+                frameTime > 1000)
+                throw new ArgumentException("Every frame sample must contain a finite frame time between 0.1 and 1000 ms.", nameof(frameSamples));
+            if (!frame.IsWarmup)
+                measuredFrameTimes.Add(frameTime);
         }
-    }
 
-    public void SetRendererMetadata(
-        int renderWidth,
-        int renderHeight,
-        double devicePixelRatio,
-        double durationSeconds,
-        int drawCalls,
-        int triangleCount,
-        string? modelId)
-    {
-        if (renderWidth < 1 || renderWidth > 7680 || renderHeight < 1 || renderHeight > 4320)
-            throw new ArgumentException("Actual renderer dimensions are invalid.");
-        if (!double.IsFinite(devicePixelRatio) || devicePixelRatio <= 0 || devicePixelRatio > 4)
-            throw new ArgumentException("Actual device pixel ratio is invalid.");
-        if (!double.IsFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > 3605)
-            throw new ArgumentException("Actual renderer duration is invalid.");
-        if (drawCalls < 0 || triangleCount < 0)
-            throw new ArgumentException("Renderer statistics cannot be negative.");
+        if (measuredFrameTimes.Count == 0)
+            throw new ArgumentException("At least one non-warm-up frame sample is required.", nameof(frameSamples));
+        ValidateRendererMetadata(metadata);
 
         lock (_lock)
         {
@@ -201,19 +230,39 @@ public class BenchmarkEngine : IDisposable
                 throw new InvalidOperationException("No benchmark is running.");
             if (_rendererMetadataReceived)
                 throw new InvalidOperationException("Renderer metadata was already submitted.");
-            if (!string.Equals(modelId, _current.Config.ModelId, StringComparison.Ordinal))
+
+            var config = _current.Config;
+            if (metadata.RenderWidth != config.ResolutionWidth ||
+                metadata.RenderHeight != config.ResolutionHeight ||
+                metadata.DevicePixelRatio != 1)
+                throw new ArgumentException("The actual drawing buffer must match the requested resolution at a 1:1 pixel ratio.");
+            if (!string.Equals(metadata.ModelId, config.ModelId, StringComparison.Ordinal))
                 throw new ArgumentException("The rendered model does not match the benchmark configuration.");
+            if (metadata.DurationSeconds < config.DurationSeconds ||
+                metadata.DurationSeconds >= config.DurationSeconds + 1.1)
+                throw new ArgumentException("The measured renderer duration does not match the requested duration.");
 
             var result = _current.Result;
-            result.ResolutionWidth = renderWidth;
-            result.ResolutionHeight = renderHeight;
-            result.ConfigurationSnapshot["resolution_actual"] = $"{renderWidth}x{renderHeight}";
-            result.ConfigurationSnapshot["device_pixel_ratio"] = devicePixelRatio.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-            result.ConfigurationSnapshot["measurement_duration_seconds"] = durationSeconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-            result.ConfigurationSnapshot["draw_calls"] = drawCalls.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            result.ConfigurationSnapshot["triangle_count"] = triangleCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            result.ConfigurationSnapshot["model_id"] = modelId ?? string.Empty;
-            _rendererDurationSeconds = durationSeconds;
+            result.ResolutionWidth = metadata.RenderWidth;
+            result.ResolutionHeight = metadata.RenderHeight;
+            result.ConfigurationSnapshot["resolution_actual"] = $"{metadata.RenderWidth}x{metadata.RenderHeight}";
+            result.ConfigurationSnapshot["device_pixel_ratio"] = metadata.DevicePixelRatio.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            result.ConfigurationSnapshot["measurement_duration_seconds"] = metadata.DurationSeconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            result.ConfigurationSnapshot["draw_calls"] = metadata.DrawCalls.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            result.ConfigurationSnapshot["triangle_count"] = metadata.TriangleCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            result.ConfigurationSnapshot["model_id"] = metadata.ModelId ?? string.Empty;
+            result.ConfigurationSnapshot["webgl_version"] = metadata.WebGlVersion ?? string.Empty;
+            result.ConfigurationSnapshot["webgl_vendor"] = metadata.WebGlVendor ?? string.Empty;
+            result.ConfigurationSnapshot["webgl_renderer"] = metadata.WebGlRenderer ?? string.Empty;
+            result.ConfigurationSnapshot["webgl_unmasked_vendor"] = metadata.UnmaskedVendor ?? string.Empty;
+            result.ConfigurationSnapshot["webgl_unmasked_renderer"] = metadata.UnmaskedRenderer ?? string.Empty;
+            result.ConfigurationSnapshot["webgl_renderer_identity"] =
+                metadata.UnmaskedRenderer ?? metadata.WebGlRenderer ?? string.Empty;
+            result.ConfigurationSnapshot["renderer_identity_status"] = metadata.RendererIdentityStatus ?? "Unknown";
+            result.ConfigurationSnapshot["webgl_context_attributes"] = metadata.ContextAttributesJson;
+            _rendererDurationSeconds = metadata.DurationSeconds;
+            _frameTimeSamples.AddRange(measuredFrameTimes);
+            _fpsSamples.AddRange(measuredFrameTimes.Select(frameTime => 1000.0 / frameTime));
             _rendererMetadataReceived = true;
         }
     }
@@ -225,6 +274,12 @@ public class BenchmarkEngine : IDisposable
         {
             if (_current == null)
                 throw new InvalidOperationException("No benchmark is running.");
+
+            if (_telemetryHandler != null)
+            {
+                _monitoring.TelemetryReceived -= _telemetryHandler;
+                _telemetryHandler = null;
+            }
 
             var result = _current.Result;
             result.CompletedAt = DateTime.UtcNow;
@@ -245,6 +300,8 @@ public class BenchmarkEngine : IDisposable
                     .ToString("R", System.Globalization.CultureInfo.InvariantCulture);
                 result.ConfigurationSnapshot["frame_time_p95_ms"] = Percentile(orderedFrameTimes, 0.95)
                     .ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                result.ConfigurationSnapshot["frame_time_p99_ms"] = Percentile(orderedFrameTimes, 0.99)
+                    .ToString("R", System.Globalization.CultureInfo.InvariantCulture);
             }
 
             if (_samples.Count > 0)
@@ -263,15 +320,15 @@ public class BenchmarkEngine : IDisposable
                 result.ErrorMessage = "Benchmark cancelled.";
                 result.Completed = false;
             }
-            else if (_fpsSamples.Count == 0)
-            {
-                result.Completed = false;
-                result.ErrorMessage = "No measured frame samples were received.";
-            }
             else if (!_rendererMetadataReceived)
             {
                 result.Completed = false;
                 result.ErrorMessage = "Actual renderer metadata was not received.";
+            }
+            else if (_fpsSamples.Count == 0)
+            {
+                result.Completed = false;
+                result.ErrorMessage = "No measured frame samples were received.";
             }
             
             if (result.Completed)
@@ -288,35 +345,23 @@ public class BenchmarkEngine : IDisposable
                 Success = result.Completed,
                 ErrorMessage = result.ErrorMessage
             };
-            Completed?.Invoke(runResult);
+            _current = null;
         }
 
-        UnsubscribeFromTelemetry();
-        lock (_lock) { _current = null; }
+        Completed?.Invoke(runResult);
         return runResult;
     }
 
-    private BenchmarkResult GetCurrentResultLocked()
+    private void OnTelemetry(string runId, HardwareTelemetry telemetry)
     {
-        return _current?.Result ?? new BenchmarkResult();
-    }
-
-    private void SubscribeToTelemetry()
-    {
-        _monitoring.TelemetryReceived += OnTelemetry;
-    }
-
-    private void UnsubscribeFromTelemetry()
-    {
-        _monitoring.TelemetryReceived -= OnTelemetry;
-    }
-
-    private void OnTelemetry(HardwareTelemetry telemetry)
-    {
+        BenchmarkTelemetrySample sample;
         lock (_lock)
         {
-            if (_current == null || telemetry.GpuId != _current.Gpu.Id) return;
-            var sample = new BenchmarkTelemetrySample
+            if (_current == null ||
+                _current.Result.Id != runId ||
+                telemetry.GpuId != _current.Gpu.Id)
+                return;
+            sample = new BenchmarkTelemetrySample
             {
                 BenchmarkId = _current.Result.Id,
                 Timestamp = telemetry.Timestamp,
@@ -331,7 +376,40 @@ public class BenchmarkEngine : IDisposable
                 FanSpeedPercent = telemetry.Values.TryGetValue("fan_speed", out var fs) ? fs : null
             };
             _samples.Add(sample);
-            SampleCollected?.Invoke(sample);
+        }
+        SampleCollected?.Invoke(sample);
+    }
+
+    private static void ValidateRendererMetadata(BenchmarkRendererMetadata metadata)
+    {
+        if (metadata.RenderWidth < 1 || metadata.RenderWidth > 7680 ||
+            metadata.RenderHeight < 1 || metadata.RenderHeight > 4320)
+            throw new ArgumentException("Actual renderer dimensions are invalid.");
+        if (!double.IsFinite(metadata.DevicePixelRatio) || metadata.DevicePixelRatio <= 0 || metadata.DevicePixelRatio > 4)
+            throw new ArgumentException("Actual device pixel ratio is invalid.");
+        if (!double.IsFinite(metadata.DurationSeconds) || metadata.DurationSeconds <= 0)
+            throw new ArgumentException("Actual renderer duration is invalid.");
+        if (metadata.DrawCalls < 0 || metadata.TriangleCount < 0)
+            throw new ArgumentException("Renderer statistics cannot be negative.");
+        if (metadata.RendererIdentityStatus is not ("Unknown" or "PossibleMatch" or "Mismatch"))
+            throw new ArgumentException("Renderer identity status must not claim an unverified physical adapter match.");
+        if (metadata.WebGlVersion?.Length > 512 ||
+            metadata.WebGlVendor?.Length > 512 ||
+            metadata.WebGlRenderer?.Length > 512 ||
+            metadata.UnmaskedVendor?.Length > 512 ||
+            metadata.UnmaskedRenderer?.Length > 512)
+            throw new ArgumentException("WebGL renderer metadata is too long.");
+        if (string.IsNullOrEmpty(metadata.ContextAttributesJson) || metadata.ContextAttributesJson.Length > 2048)
+            throw new ArgumentException("WebGL context metadata is too long.");
+        try
+        {
+            using var attributes = System.Text.Json.JsonDocument.Parse(metadata.ContextAttributesJson);
+            if (attributes.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                throw new ArgumentException("WebGL context attributes must be a JSON object.");
+        }
+        catch (System.Text.Json.JsonException ex)
+        {
+            throw new ArgumentException("WebGL context attributes are invalid JSON.", ex);
         }
     }
 
@@ -347,6 +425,8 @@ public class BenchmarkEngine : IDisposable
 
     private static IDictionary<string, object> NormalizeRenderingOptions(IDictionary<string, object> options)
     {
+        if (options == null)
+            throw new ArgumentException("Rendering options are required.", nameof(options));
         var normalized = new Dictionary<string, object>(StringComparer.Ordinal)
         {
             ["textures"] = true,
@@ -386,7 +466,20 @@ public class BenchmarkEngine : IDisposable
         return values.Count > 0 ? values.Average() : (double?)null;
     }
 
-    public void Dispose() { }
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_telemetryHandler != null)
+            {
+                _monitoring.TelemetryReceived -= _telemetryHandler;
+                _telemetryHandler = null;
+            }
+            _current = null;
+        }
+    }
 
     public sealed class BenchmarkRunDescriptor
     {
@@ -442,6 +535,11 @@ public static class BenchmarkComparison
         CompareValue("device_pixel_ratio", "Device pixel ratios differ or are missing.");
         CompareValue("quality", "Quality presets differ.");
         CompareValue("rendering_options", "Rendering options differ.");
+        CompareValue("warmup_seconds", "Warm-up durations differ or are missing.");
+        CompareValue("gpu_driver", "GPU driver versions differ or are missing.");
+        CompareValue("webgl_renderer_identity", "WebGL renderer strings differ or are missing.");
+        CompareValue("renderer_identity_status", "Renderer-to-GPU match statuses differ or are missing.");
+        CompareValue("webgl_context_attributes", "WebGL context attributes differ or are missing.");
         if (!string.Equals(a.GpuId, b.GpuId, StringComparison.Ordinal))
             warnings.Add("Runs used different GPUs; this is a cross-GPU comparison.");
         return warnings;

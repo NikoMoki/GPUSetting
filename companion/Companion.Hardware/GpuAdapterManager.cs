@@ -109,7 +109,6 @@ public class GpuAdapterManager : IDisposable
         var results = new List<GpuInfo>();
         foreach (var adapter in _adapters)
         {
-            if (!adapter.IsAvailable) continue;
             try
             {
                 foreach (var info in adapter.DetectAll())
@@ -133,7 +132,7 @@ public class GpuAdapterManager : IDisposable
 
     public IGpuAdapter? GetAdapterForGpu(GpuInfo gpu)
     {
-        return _adapters.FirstOrDefault(a => a.Manufacturer == gpu.Manufacturer && a.IsAvailable);
+        return _adapters.FirstOrDefault(a => a.Manufacturer == gpu.Manufacturer);
     }
 
     public void Dispose()

@@ -40,17 +40,20 @@ installer/  Inno Setup Windows installer
 ## Quick start (development)
 
 ```powershell
-# Backend
-cd companion
-dotnet run --project Companion.API/Companion.API.csproj
+# Build the UI served by the Companion
+npm ci --prefix frontend
+npm run build --prefix frontend
 
-# Frontend (another terminal)
-cd frontend
-npm install
-npm run dev
+# Start the Companion; it opens the UI and creates a local browser session
+$env:Companion__OpenBrowser = "true"
+dotnet run --project companion/Companion.API/Companion.API.csproj
+
+# Optional: start Vite for hot reload after authorizing the same browser
+npm run dev --prefix frontend -- --host 127.0.0.1
 ```
 
-Then open http://localhost:5173.
+For Vite, use `http://127.0.0.1:5173` in the browser opened by the Companion.
+Opening Vite in a fresh browser session does not create a local API session.
 
 ## Build
 
@@ -69,7 +72,28 @@ of benchmark records. No mock hardware telemetry is used in production.
   capabilities are reported as unavailable or unsupported.
 - **AMD:** WMI detects AMD GPUs. Vendor telemetry and control operations are
   unavailable until an approved ADL or equivalent interface is integrated.
-- **Intel:** WMI detects Intel graphics and distinguishes Arc/discrete-style
-  names from integrated-style names. Configuration controls are unsupported;
-  telemetry is unavailable unless a documented real metric source is available.
+- **Intel:** WMI detects Intel graphics. Bus type is left unknown rather than
+  inferred from a model name. Configuration controls are unsupported; telemetry
+  is unavailable unless a documented real metric source is available.
+- GPU discovery is repeated when the Companion detects hardware, so adapter
+  availability changes are not frozen at process startup.
 - **Mock adapter:** Development/testing only and disabled by default.
+
+## Benchmark measurement limits
+
+Standard uses a 1920×1080 drawing buffer, a fixed 60-second measurement, and a
+5-second warm-up. Custom runs use the requested drawing-buffer size, a
+configurable warm-up, and exclude warm-up frames from frame-time statistics.
+Actual WebGL renderer strings and context attributes are saved when available.
+The browser's optional renderer extension can only suggest a match with the
+selected WMI GPU; GPU identity is never marked verified. The browser may render
+on a different adapter than the one providing hardware telemetry. Frame
+intervals measure application rendering cadence, not GPU execution time.
+
+The Companion checks local Host and allowed Origin values, requires an Origin
+for mutating API requests and WebSocket connections, and uses short-lived
+HttpOnly cookies. The bootstrap proof is not placed in a URL. This is not a
+security boundary against a malicious process running as the same Windows user.
+Model storage validates containment and rejects reparse points, but path checks
+are not atomic with later file operations; a same-user process racing filesystem
+changes is outside the protection boundary.

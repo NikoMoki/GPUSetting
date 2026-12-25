@@ -62,15 +62,7 @@ public class BenchmarkController : ControllerBase
 
         try
         {
-            _engine.SetRendererMetadata(
-                request.RendererMetadata.RenderWidth,
-                request.RendererMetadata.RenderHeight,
-                request.RendererMetadata.DevicePixelRatio,
-                request.RendererMetadata.DurationSeconds,
-                request.RendererMetadata.DrawCalls,
-                request.RendererMetadata.TriangleCount,
-                request.RendererMetadata.ModelId);
-            _engine.AddFrameSamples(request.Frames ?? Array.Empty<BenchmarkFrameSample>());
+            _engine.SubmitRendererMeasurement(request.Frames, request.RendererMetadata);
             return Ok(new { accepted = true });
         }
         catch (ArgumentException ex)
@@ -141,15 +133,5 @@ public class BenchmarkController : ControllerBase
 }
 
 public record CompareRequest(string[]? Ids);
-public record BenchmarkRendererMetadata(
-    int RenderWidth,
-    int RenderHeight,
-    double DevicePixelRatio,
-    double DurationSeconds,
-    int DrawCalls,
-    int TriangleCount,
-    string? ModelId);
-public record BenchmarkFrameRequest(
-    BenchmarkFrameSample[]? Frames,
-    BenchmarkRendererMetadata? RendererMetadata);
+public record BenchmarkFrameRequest(BenchmarkFrameSample?[]? Frames, BenchmarkRendererMetadata? RendererMetadata);
 public record BenchmarkCompleteRequest(bool Cancelled = false);

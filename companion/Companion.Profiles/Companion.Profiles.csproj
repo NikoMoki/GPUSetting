@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Companion.Profiles</RootNamespace>
+    <AssemblyName>Companion.Profiles</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Companion.Storage\Companion.Storage.csproj" />
+    <ProjectReference Include="..\Companion.Hardware\Companion.Hardware.csproj" />
+  </ItemGroup>
+
+</Project>

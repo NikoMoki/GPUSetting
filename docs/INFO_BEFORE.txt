@@ -1,0 +1,20 @@
+GPUSetting — GPU Configuration, Monitoring and 3D Testing Platform
+
+Version 1.0.0
+
+GPUSetting is installed on this computer. The application consists of:
+
+1. GPUSetting Companion — a local Windows service that accesses your GPU
+   hardware through supported interfaces. It binds only to the local machine
+   (127.0.0.1) and never exposes hardware-control endpoints to remote networks.
+
+2. GPUSetting Frontend — a web-based user interface that communicates with the
+   Companion through a secure local API.
+
+To start GPUSetting, launch "GPUSetting Companion" from the Start menu, then
+open the GPUSetting frontend shortcut.
+
+Supported languages: English, German, Russian.
+Supported GPUs: NVIDIA, AMD, Intel.
+
+For full documentation, see docs/USER_GUIDE.md in the installation folder.

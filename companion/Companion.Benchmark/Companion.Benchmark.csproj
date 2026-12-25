@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Companion.Benchmark</RootNamespace>
+    <AssemblyName>Companion.Benchmark</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Companion.Hardware\Companion.Hardware.csproj" />
+    <ProjectReference Include="..\Companion.Monitoring\Companion.Monitoring.csproj" />
+    <ProjectReference Include="..\Companion.Storage\Companion.Storage.csproj" />
+  </ItemGroup>
+
+</Project>

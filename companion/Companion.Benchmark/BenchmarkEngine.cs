@@ -33,6 +33,12 @@ public class BenchmarkRunResult
     public string? ErrorMessage { get; set; }
 }
 
+public class BenchmarkFrameSample
+{
+    public double? Fps { get; set; }
+    public double? FrameTimeMs { get; set; }
+}
+
 /// <summary>
 /// Benchmark engine. Runs a 3D test scene for a configured duration, collects
 /// real telemetry via the monitoring service, and persists results to SQLite.
@@ -44,6 +50,9 @@ public class BenchmarkEngine : IDisposable
     private readonly GpuAdapterManager _adapterManager;
     private readonly object _lock = new();
     private BenchmarkRunDescriptor? _current;
+    private readonly List<BenchmarkTelemetrySample> _samples = new();
+    private readonly List<double> _fpsSamples = new();
+    private readonly List<double> _frameTimeSamples = new();
 
     public event Action<BenchmarkTelemetrySample>? SampleCollected;
     public event Action<BenchmarkRunResult>? Completed;
@@ -60,9 +69,10 @@ public class BenchmarkEngine : IDisposable
     public bool IsRunning => _current != null;
 
     /// <summary>
-    /// Start a benchmark run. Runs on a background thread.
+    /// Starts a benchmark session. The frontend renderer supplies measured frame
+    /// data; this engine never generates synthetic FPS values.
     /// </summary>
-    public BenchmarkRunResult Run(BenchmarkConfiguration config)
+    public BenchmarkRunResult Start(BenchmarkConfiguration config)
     {
         lock (_lock)
         {
@@ -96,134 +106,134 @@ public class BenchmarkEngine : IDisposable
             };
 
             _current = new BenchmarkRunDescriptor(config, result, gpu);
+            _samples.Clear();
+            _fpsSamples.Clear();
+            _frameTimeSamples.Clear();
         }
 
-        try
+        SubscribeToTelemetry();
+        return new BenchmarkRunResult { Result = GetCurrentResultLocked(), Samples = new(), Success = true };
+    }
+
+    public void AddFrameSamples(IEnumerable<BenchmarkFrameSample> frameSamples)
+    {
+        lock (_lock)
         {
-            return RunLoop();
-        }
-        finally
-        {
-            lock (_lock) { _current = null; }
+            if (_current == null)
+                throw new InvalidOperationException("No benchmark is running.");
+
+            foreach (var frame in frameSamples)
+            {
+                if (frame.Fps.HasValue && frame.Fps.Value > 0)
+                    _fpsSamples.Add(frame.Fps.Value);
+                if (frame.FrameTimeMs.HasValue && frame.FrameTimeMs.Value > 0)
+                    _frameTimeSamples.Add(frame.FrameTimeMs.Value);
+            }
         }
     }
 
-    private BenchmarkRunResult RunLoop()
+    public BenchmarkRunResult Complete(bool cancelled = false)
     {
-        // Snapshot current state for the run.
-        BenchmarkConfiguration config;
-        BenchmarkResult result;
-        GpuInfo gpu;
+        BenchmarkRunResult runResult;
         lock (_lock)
         {
-            config = _current!.Config;
-            result = _current.Result;
-            gpu = _current.Gpu;
-        }
+            if (_current == null)
+                throw new InvalidOperationException("No benchmark is running.");
 
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        var samples = new List<BenchmarkTelemetrySample>();
-        var fpsSamples = new List<double>();
-        var frameTimeSamples = new List<double>();
-        var endTime = stopwatch.Elapsed + TimeSpan.FromSeconds(config.DurationSeconds);
+            var result = _current.Result;
+            result.CompletedAt = DateTime.UtcNow;
+            result.Completed = !cancelled;
+            result.DurationSeconds = (result.CompletedAt.Value - result.StartedAt).TotalSeconds;
 
-        // Subscribe to telemetry during the run.
-        void OnTelemetry(HardwareTelemetry t)
-        {
-            lock (_lock)
+            if (_fpsSamples.Count > 0)
             {
-                if (_current == null) return;
-                var sample = new BenchmarkTelemetrySample
-                {
-                    BenchmarkId = result.Id,
-                    Timestamp = t.Timestamp,
-                    Fps = null, // filled by the renderer/host
-                    FrameTimeMs = null,
-                    GpuUsagePercent = t.Values.TryGetValue("gpu_usage", out var gu) ? gu : null,
-                    VramUsageMb = t.Values.TryGetValue("vram_usage", out var vu) ? vu : null,
-                    TemperatureC = t.Values.TryGetValue("temperature", out var temp) ? temp : null,
-                    CoreClockMhz = t.Values.TryGetValue("core_clock", out var cc) ? cc : null,
-                    MemoryClockMhz = t.Values.TryGetValue("memory_clock", out var mc) ? mc : null,
-                    PowerWatt = t.Values.TryGetValue("power", out var pw) ? pw : null,
-                    FanSpeedPercent = t.Values.TryGetValue("fan_speed", out var fs) ? fs : null
-                };
-                samples.Add(sample);
-                SampleCollected?.Invoke(sample);
+                result.AverageFps = _fpsSamples.Average();
+                result.MinFps = _fpsSamples.Min();
+                result.MaxFps = _fpsSamples.Max();
             }
-        }
-        _monitoring.TelemetryReceived += OnTelemetry;
-
-        try
-        {
-            // Simulate frame-by-frame benchmark loop. In the real product the
-            // frontend Three.js renderer drives FPS; here the Companion provides
-            // the timing scaffold and telemetry collection.
-            while (stopwatch.Elapsed < endTime)
+            if (_frameTimeSamples.Count > 0)
             {
-                var remaining = (endTime - stopwatch.Elapsed).TotalMilliseconds;
-                var frameDelay = Math.Max(8, Math.Min(16, remaining));
-                Thread.Sleep((int)frameDelay);
-
-                // Simulated FPS sample based on quality preset (benchmark engine timing scaffold).
-                var baseFps = config.QualityPreset switch
-                {
-                    "Low" => 120.0,
-                    "Medium" => 90.0,
-                    "High" => 60.0,
-                    "Ultra" => 35.0,
-                    _ => 75.0
-                };
-                var jitter = (new Random().NextDouble() - 0.5) * 8;
-                var fps = Math.Max(1, baseFps + jitter);
-                fpsSamples.Add(fps);
-                frameTimeSamples.Add(1000.0 / fps);
+                result.AverageFrameTimeMs = _frameTimeSamples.Average();
             }
+
+            if (_samples.Count > 0)
+            {
+                result.AvgGpuUsagePercent = Average(_samples, s => s.GpuUsagePercent);
+                result.AvgVramUsageMb = Average(_samples, s => s.VramUsageMb);
+                result.AvgTemperatureC = Average(_samples, s => s.TemperatureC);
+                result.AvgCoreClockMhz = Average(_samples, s => s.CoreClockMhz);
+                result.AvgMemoryClockMhz = Average(_samples, s => s.MemoryClockMhz);
+                result.AvgPowerWatt = Average(_samples, s => s.PowerWatt);
+                result.AvgFanSpeedPercent = Average(_samples, s => s.FanSpeedPercent);
+            }
+
+            if (cancelled)
+            {
+                result.ErrorMessage = "Benchmark cancelled.";
+                result.Completed = false;
+            }
+            else if (_fpsSamples.Count == 0)
+            {
+                result.Completed = false;
+                result.ErrorMessage = "No measured frame samples were received.";
+            }
+
+            _repository.Add(result);
+            foreach (var sample in _samples)
+                _repository.AddTelemetrySample(sample);
+
+            runResult = new BenchmarkRunResult
+            {
+                Result = result,
+                Samples = new List<BenchmarkTelemetrySample>(_samples),
+                Success = result.Completed,
+                ErrorMessage = result.ErrorMessage
+            };
+            Completed?.Invoke(runResult);
         }
-        catch (Exception ex)
-        {
-            result.Completed = false;
-            result.ErrorMessage = ex.Message;
-            return new BenchmarkRunResult { Result = result, Samples = samples, Success = false, ErrorMessage = ex.Message };
-        }
-        finally
-        {
-            _monitoring.TelemetryReceived -= OnTelemetry;
-        }
 
-        stopwatch.Stop();
-
-        // Aggregate metrics.
-        result.CompletedAt = DateTime.UtcNow;
-        result.Completed = true;
-        result.DurationSeconds = stopwatch.Elapsed.TotalSeconds;
-
-        if (fpsSamples.Count > 0)
-        {
-            result.AverageFps = fpsSamples.Average();
-            result.MinFps = fpsSamples.Min();
-            result.MaxFps = fpsSamples.Max();
-            result.AverageFrameTimeMs = frameTimeSamples.Average();
-        }
-
-        if (samples.Count > 0)
-        {
-            result.AvgGpuUsagePercent = Average(samples, s => s.GpuUsagePercent);
-            result.AvgVramUsageMb = Average(samples, s => s.VramUsageMb);
-            result.AvgTemperatureC = Average(samples, s => s.TemperatureC);
-            result.AvgCoreClockMhz = Average(samples, s => s.CoreClockMhz);
-            result.AvgMemoryClockMhz = Average(samples, s => s.MemoryClockMhz);
-            result.AvgPowerWatt = Average(samples, s => s.PowerWatt);
-            result.AvgFanSpeedPercent = Average(samples, s => s.FanSpeedPercent); // always null from adapter
-        }
-
-        // Persist.
-        _repository.Add(result);
-        foreach (var s in samples)
-            _repository.AddTelemetrySample(s);
-
-        var runResult = new BenchmarkRunResult { Result = result, Samples = samples, Success = true };
-        Completed?.Invoke(runResult);
+        UnsubscribeFromTelemetry();
+        lock (_lock) { _current = null; }
         return runResult;
+    }
+
+    private BenchmarkResult GetCurrentResultLocked()
+    {
+        return _current?.Result ?? new BenchmarkResult();
+    }
+
+    private void SubscribeToTelemetry()
+    {
+        _monitoring.TelemetryReceived += OnTelemetry;
+    }
+
+    private void UnsubscribeFromTelemetry()
+    {
+        _monitoring.TelemetryReceived -= OnTelemetry;
+    }
+
+    private void OnTelemetry(HardwareTelemetry telemetry)
+    {
+        lock (_lock)
+        {
+            if (_current == null) return;
+            var sample = new BenchmarkTelemetrySample
+            {
+                BenchmarkId = _current.Result.Id,
+                Timestamp = telemetry.Timestamp,
+                Fps = null,
+                FrameTimeMs = null,
+                GpuUsagePercent = telemetry.Values.TryGetValue("gpu_usage", out var gu) ? gu : null,
+                VramUsageMb = telemetry.Values.TryGetValue("vram_usage", out var vu) ? vu : null,
+                TemperatureC = telemetry.Values.TryGetValue("temperature", out var temp) ? temp : null,
+                CoreClockMhz = telemetry.Values.TryGetValue("core_clock", out var cc) ? cc : null,
+                MemoryClockMhz = telemetry.Values.TryGetValue("memory_clock", out var mc) ? mc : null,
+                PowerWatt = telemetry.Values.TryGetValue("power", out var pw) ? pw : null,
+                FanSpeedPercent = telemetry.Values.TryGetValue("fan_speed", out var fs) ? fs : null
+            };
+            _samples.Add(sample);
+            SampleCollected?.Invoke(sample);
+        }
     }
 
     private static double? Average(List<BenchmarkTelemetrySample> samples, Func<BenchmarkTelemetrySample, double?> selector)

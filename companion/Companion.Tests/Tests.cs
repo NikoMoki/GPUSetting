@@ -1,6 +1,7 @@
 using Xunit;
 using Companion.Benchmark;
 using Companion.Hardware;
+using Companion.Monitoring;
 using Companion.Profiles;
 using Companion.Security;
 using Companion.Storage;
@@ -260,6 +261,67 @@ public class ProfileServiceTests
         Assert.NotEqual(original.Id, copy.Id);
         Assert.Equal("Copy", copy.Name);
         Assert.Equal(100, copy.Settings.CoreClockOffsetMhz);
+    }
+}
+
+public class BenchmarkEngineTests
+{
+    [Fact]
+    public void Complete_AggregatesRendererFrameSamples()
+    {
+        using var manager = new GpuAdapterManager();
+        using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_{Guid.NewGuid():N}.db"));
+        using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
+        var repository = new BenchmarkRepository(db);
+        using var engine = new BenchmarkEngine(monitoring, repository, manager);
+
+        var config = new BenchmarkConfiguration
+        {
+            Name = "Real frame test",
+            Mode = BenchmarkMode.Custom,
+            SceneId = "test-scene",
+            QualityPreset = "Medium",
+            ResolutionWidth = 1920,
+            ResolutionHeight = 1080,
+            DurationSeconds = 1,
+            GpuId = "mock-nvidia-rtx-4080"
+        };
+
+        engine.Start(config);
+        engine.AddFrameSamples(new[]
+        {
+            new BenchmarkFrameSample { Fps = 60, FrameTimeMs = 16.67 },
+            new BenchmarkFrameSample { Fps = 50, FrameTimeMs = 20 },
+            new BenchmarkFrameSample { Fps = 40, FrameTimeMs = 25 }
+        });
+
+        var completed = engine.Complete();
+        Assert.True(completed.Success);
+        Assert.Equal(50, completed.Result.AverageFps);
+        Assert.Equal(40, completed.Result.MinFps);
+        Assert.Equal(60, completed.Result.MaxFps);
+        Assert.InRange(completed.Result.AverageFrameTimeMs!.Value, 20.55, 20.57);
+    }
+
+    [Fact]
+    public void Complete_FailsWithoutMeasuredFrames()
+    {
+        using var manager = new GpuAdapterManager();
+        using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_{Guid.NewGuid():N}.db"));
+        using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
+        var repository = new BenchmarkRepository(db);
+        using var engine = new BenchmarkEngine(monitoring, repository, manager);
+
+        engine.Start(new BenchmarkConfiguration
+        {
+            Name = "No frames",
+            GpuId = "mock-nvidia-rtx-4080",
+            DurationSeconds = 1
+        });
+
+        var completed = engine.Complete();
+        Assert.False(completed.Success);
+        Assert.Equal("No measured frame samples were received.", completed.ErrorMessage);
     }
 }
 

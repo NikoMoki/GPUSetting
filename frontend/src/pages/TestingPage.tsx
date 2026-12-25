@@ -1,4 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { Canvas, useFrame } from '@react-three/fiber';
+import { OrbitControls, useGLTF } from '@react-three/drei';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { useLoader } from '@react-three/fiber';
 import { t } from '@/i18n';
 import {
   Card,
@@ -42,16 +46,7 @@ export function TestingPage() {
     }
     setError(null);
     try {
-      const model: ModelInfo = {
-        id: crypto.randomUUID(),
-        name: file.name,
-        filePath: URL.createObjectURL(file),
-        format: ext!,
-        fileSizeBytes: file.size,
-        hasTextures: true,
-        importedAt: new Date().toISOString(),
-      };
-      const added = await api.addModel(model);
+      const added = await api.uploadModel(file);
       setModels((m) => [...m, added]);
       setSelectedModel(added.id);
     } catch (err: any) {
@@ -456,19 +451,99 @@ function PreviewViewport({
   quality: QualityPreset;
   resolution: { width: number; height: number };
 }) {
+  const Model = () => {
+    if (model?.format === 'obj') {
+      const object = useLoader(OBJLoader, model.filePath);
+      return <primitive object={object} />;
+    }
+    if (model?.format === 'glb' || model?.format === 'gltf') {
+      const gltf = useGLTF(model.filePath);
+      return <primitive object={gltf.scene} />;
+    }
+    return null;
+  };
+
   return (
-    <div className="w-full h-full flex items-center justify-center text-muted-foreground p-8">
-      <div className="text-center">
-        <div className="text-2xl mb-2">🖼️</div>
-        <p className="font-medium">{model?.name}</p>
-        <p className="text-xs text-muted-foreground mt-2">
-          Interactive 3D viewport (React Three Fiber). Quality: {quality} • {resolution.width}×{resolution.height}
-        </p>
-        <p className="text-xs text-muted-foreground mt-1">
-          Orbit to rotate, scroll to zoom. Preview does not run a benchmark.
-        </p>
+    <div className="w-full h-full">
+      <Canvas
+        camera={{ position: [3, 2, 5], fov: 50 }}
+        gl={{ antialias: quality === 'High' || quality === 'Ultra' }}
+        shadows={quality === 'High' || quality === 'Ultra'}
+        dpr={quality === 'Low' ? 1 : 1.5}
+      >
+        <color attach="background" args={['#18181b']} />
+        <ambientLight intensity={0.6} />
+        <directionalLight position={[5, 8, 5]} intensity={1.2} castShadow />
+        <group>
+          <Model />
+        </group>
+        <gridHelper args={[20, 20, '#52525b', '#27272a']} />
+        <OrbitControls makeDefault />
+      </Canvas>
+      <div className="absolute left-3 bottom-3 rounded-md bg-black/60 px-3 py-2 text-xs text-muted-foreground">
+        {model?.name} • {quality} • {resolution.width}×{resolution.height} • Preview only
       </div>
     </div>
+  );
+}
+
+function BenchmarkCaptureViewport({
+  model,
+  durationSeconds,
+  quality,
+  onComplete,
+}: {
+  model: ModelInfo | null;
+  durationSeconds: number;
+  quality: QualityPreset;
+  onComplete: (frames: Array<{ fps: number; frameTimeMs: number }>) => void;
+}) {
+  const framesRef = useRef<Array<{ fps: number; frameTimeMs: number }>>([]);
+  const completedRef = useRef(false);
+
+  const Capture = () => {
+    useFrame((state, delta) => {
+      if (completedRef.current) return;
+      if (delta > 0) {
+        framesRef.current.push({
+          fps: 1 / delta,
+          frameTimeMs: delta * 1000,
+        });
+      }
+      if (state.clock.elapsedTime >= durationSeconds) {
+        completedRef.current = true;
+        onComplete(framesRef.current.slice());
+      }
+    });
+    return null;
+  };
+
+  const BenchmarkModel = () => {
+    if (model?.format === 'obj') {
+      const object = useLoader(OBJLoader, model.filePath);
+      return <primitive object={object} />;
+    }
+    if (model?.format === 'glb' || model?.format === 'gltf') {
+      const gltf = useGLTF(model.filePath);
+      return <primitive object={gltf.scene} />;
+    }
+    return null;
+  };
+
+  return (
+    <Canvas
+      camera={{ position: [3, 2, 5], fov: 50 }}
+      gl={{ antialias: quality === 'High' || quality === 'Ultra' }}
+      shadows={quality === 'High' || quality === 'Ultra'}
+      dpr={quality === 'Low' ? 1 : 1.5}
+    >
+      <color attach="background" args={['#18181b']} />
+      <ambientLight intensity={0.6} />
+      <directionalLight position={[5, 8, 5]} intensity={1.2} castShadow />
+      <BenchmarkModel />
+      <gridHelper args={[20, 20, '#52525b', '#27272a']} />
+      <Capture />
+    </Canvas>
   );
 }
 
@@ -491,6 +566,7 @@ function BenchmarkSection({
   const [result, setResult] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
   const [duration, setDuration] = useState(60);
+  const [measuring, setMeasuring] = useState(false);
 
   const sceneId = selectedModel ? `scene-${selectedModel}` : 'scene-default';
 
@@ -500,9 +576,13 @@ function BenchmarkSection({
       return;
     }
     setRunning(true);
+    setMeasuring(false);
     setError(null);
     setResult(null);
     try {
+      const gpus = await api.detectGpus();
+      if (!gpus.length) throw new Error('No supported GPU detected.');
+      const detectedGpuId = gpus[0].id;
       const config: BenchmarkConfiguration = {
         name: `Benchmark - ${models.find((m) => m.id === selectedModel)?.name}`,
         mode: 'Custom',
@@ -512,13 +592,25 @@ function BenchmarkSection({
         resolutionHeight: resolution.height,
         durationSeconds: duration,
         renderingOptions: options,
-        gpuId: 'gpu-1',
+        gpuId: detectedGpuId,
       };
-      const res = await api.runBenchmark(config);
-      setResult(res);
+      await api.startBenchmark(config);
+      setMeasuring(true);
+    } catch (err: any) {
+      setError(err.message || t('testing.benchmark_failed'));
+      setRunning(false);
+    }
+  };
+
+  const handleMeasured = async (frames: Array<{ fps: number; frameTimeMs: number }>) => {
+    try {
+      await api.submitBenchmarkFrames(frames);
+      const response = await api.completeBenchmark(false);
+      setResult(response.result);
     } catch (err: any) {
       setError(err.message || t('testing.benchmark_failed'));
     } finally {
+      setMeasuring(false);
       setRunning(false);
     }
   };
@@ -556,6 +648,24 @@ function BenchmarkSection({
             {!selectedModel && <p className="text-xs text-muted-foreground mt-2">Select a model in the Model Library.</p>}
           </CardContent>
         </Card>
+        {measuring && (
+          <Card>
+            <CardHeader>
+              <CardTitle>Live benchmark</CardTitle>
+              <CardDescription>
+                Frames are measured by the renderer. No synthetic FPS values are used.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="h-[420px] p-0 overflow-hidden">
+              <BenchmarkCaptureViewport
+                model={models.find((m) => m.id === selectedModel) ?? null}
+                durationSeconds={duration}
+                quality={quality}
+                onComplete={handleMeasured}
+              />
+            </CardContent>
+          </Card>
+        )}
       </div>
       <div className="lg:col-span-1">
         <Card>

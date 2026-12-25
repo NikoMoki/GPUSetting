@@ -70,10 +70,8 @@ export function GpuProfiles({ gpuId }: { gpuId: string }) {
     if (!p) return;
     try {
       const res: any = await api.applySettings(p.settings);
-      // eslint-disable-next-line no-alert
       alert(res.success ? t('gpu.profile_applied') : t('gpu.apply_failed'));
     } catch (e: any) {
-      // eslint-disable-next-line no-alert
       alert(e.message || t('gpu.apply_failed'));
     }
   };

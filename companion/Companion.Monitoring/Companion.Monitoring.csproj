@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>Companion.Monitoring</RootNamespace>
@@ -11,6 +11,10 @@
   <ItemGroup>
     <ProjectReference Include="..\Companion.Hardware\Companion.Hardware.csproj" />
     <ProjectReference Include="..\Companion.Storage\Companion.Storage.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.4.1-pre1" />
   </ItemGroup>
 
 </Project>

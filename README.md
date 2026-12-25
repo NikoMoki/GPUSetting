@@ -9,7 +9,7 @@ GPUSetting is a user-friendly GPU control, monitoring, 3D visualization and
 benchmarking platform. It combines:
 
 - A modern web-based frontend (React, TypeScript, Vite, Tailwind CSS)
-- A local Windows Companion (.NET 9, C#) for safe hardware access
+- A local Windows Companion (.NET 10, C#) for safe hardware access
 - Real-time 3D rendering (Three.js, React Three Fiber)
 - GPU profiles and graphics profiles
 - Benchmark result storage and comparison (SQLite)
@@ -33,7 +33,7 @@ technically accurate. Not a copy of MSI Afterburner.
 
 ```
 frontend/   React + Vite + TypeScript + Tailwind + Three.js + R3F + Recharts
-companion/  .NET 9 C# — ASP.NET Core API + WebSocket + SQLite + WMI
+companion/  .NET 10 C# — ASP.NET Core API + WebSocket + SQLite + WMI
 installer/  Inno Setup Windows installer
 ```
 

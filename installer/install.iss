@@ -39,7 +39,7 @@ Name: "quicklaunchicon"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescrip
 
 [Files]
 ; Companion application (published self-contained .NET app)
-Source: "..\companion\Companion.API\bin\Release\net9.0-windows\win-x64\publish\*"; DestDir: "{app}"; Flags: ignoresubdirrecurse
+Source: "..\companion\Companion.API\bin\Release\net10.0-windows\win-x64\publish\*"; DestDir: "{app}"; Flags: ignoresubdirrecurse
 ; Frontend static build
 Source: "..\frontend\dist\*"; DestDir: "{app}\frontend"; Flags: ignoresubdirrecurse
 

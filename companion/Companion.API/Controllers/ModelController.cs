@@ -2,6 +2,7 @@ using Companion.Storage;
 using Companion.Storage.Models;
 using Companion.Storage.Repositories;
 using Microsoft.AspNetCore.Mvc;
+using System.Text.RegularExpressions;
 
 namespace Companion.API.Controllers;
 
@@ -21,6 +22,69 @@ public class ModelController : ControllerBase
     {
         var m = _repository.GetById(id);
         return m == null ? NotFound(new { error = "Model not found." }) : Ok(m);
+    }
+
+    [HttpPost("upload")]
+    [RequestSizeLimit(500 * 1024 * 1024)]
+    [Consumes("multipart/form-data")]
+    public async Task<IActionResult> Upload([FromForm] IFormFile file)
+    {
+        if (file == null || file.Length == 0)
+            return BadRequest(new { error = "No model file was provided." });
+
+        var extension = Path.GetExtension(file.FileName).TrimStart('.').ToLowerInvariant();
+        var allowed = new[] { "glb", "gltf", "obj" };
+        if (!allowed.Contains(extension))
+            return BadRequest(new { error = $"Unsupported format '{extension}'. Supported: glb, gltf, obj." });
+
+        var safeName = Regex.Replace(Path.GetFileNameWithoutExtension(file.FileName), @"[^a-zA-Z0-9_-]", "_");
+        if (string.IsNullOrWhiteSpace(safeName)) safeName = "model";
+
+        var modelId = Guid.NewGuid().ToString("N");
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var modelDirectory = Path.Combine(localAppData, "GPUSetting", "models", modelId);
+        Directory.CreateDirectory(modelDirectory);
+
+        var storedName = $"{safeName}.{extension}";
+        var storedPath = Path.Combine(modelDirectory, storedName);
+        await using (var stream = System.IO.File.Create(storedPath))
+        {
+            await file.CopyToAsync(stream);
+        }
+
+        var model = new ModelInfo
+        {
+            Id = modelId,
+            Name = file.FileName,
+            FilePath = storedPath,
+            Format = extension,
+            FileSizeBytes = file.Length,
+            HasTextures = extension != "obj",
+            ImportedAt = DateTime.UtcNow
+        };
+        _repository.Add(model);
+
+        model.FilePath = $"/api/model/{model.Id}/file";
+        return Ok(model);
+    }
+
+    [HttpGet("{id}/file")]
+    public IActionResult DownloadFile(string id)
+    {
+        var model = _repository.GetById(id);
+        if (model == null) return NotFound();
+
+        if (!System.IO.File.Exists(model.FilePath))
+            return NotFound(new { error = "The imported model file is missing." });
+
+        var contentType = model.Format switch
+        {
+            "gltf" => "model/gltf+json",
+            "glb" => "model/gltf-binary",
+            "obj" => "text/plain",
+            _ => "application/octet-stream"
+        };
+        return PhysicalFile(model.FilePath, contentType);
     }
 
     [HttpPost]

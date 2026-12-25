@@ -190,6 +190,24 @@ export const api = {
       body: JSON.stringify(config),
     });
   },
+  async startBenchmark(config: BenchmarkConfiguration): Promise<any> {
+    return request('/api/benchmark/start', {
+      method: 'POST',
+      body: JSON.stringify(config),
+    });
+  },
+  async submitBenchmarkFrames(frames: Array<{ fps?: number; frameTimeMs?: number }>): Promise<any> {
+    return request('/api/benchmark/frames', {
+      method: 'POST',
+      body: JSON.stringify({ frames }),
+    });
+  },
+  async completeBenchmark(cancelled = false): Promise<any> {
+    return request('/api/benchmark/complete', {
+      method: 'POST',
+      body: JSON.stringify({ cancelled }),
+    });
+  },
   async getBenchmarkResults(): Promise<BenchmarkResult[]> {
     return request('/api/benchmark/results');
   },
@@ -214,13 +232,40 @@ export const api = {
 
   // Models
   async getModels(): Promise<ModelInfo[]> {
-    return request('/api/model');
+    const base = getBaseUrl();
+    const models = await request('/api/model');
+    return (models as ModelInfo[]).map((model) =>
+      model.filePath?.startsWith('/')
+        ? { ...model, filePath: `${base}${model.filePath}` }
+        : model
+    );
   },
   async getModel(id: string): Promise<ModelInfo> {
     return request(`/api/model/${encodeURIComponent(id)}`);
   },
   async addModel(model: ModelInfo): Promise<ModelInfo> {
     return request('/api/model', { method: 'POST', body: JSON.stringify(model) });
+  },
+  async uploadModel(file: File): Promise<ModelInfo> {
+    const base = getBaseUrl();
+    const token = localStorage.getItem('gpust:token');
+    const form = new FormData();
+    form.append('file', file);
+    const headers = new Headers();
+    if (token) headers.set('X-Access-Token', token);
+    headers.set('Origin', base || window.location.origin);
+    const res = await fetch(`${base}/api/model/upload`, {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(body || `Model upload failed: ${res.status}`);
+    }
+    const model = await res.json();
+    if (model.filePath?.startsWith('/')) model.filePath = `${base}${model.filePath}`;
+    return model;
   },
   async updateModel(id: string, model: ModelInfo): Promise<ModelInfo> {
     return request(`/api/model/${encodeURIComponent(id)}`, {

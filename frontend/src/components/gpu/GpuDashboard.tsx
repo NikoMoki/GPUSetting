@@ -100,14 +100,11 @@ export function GpuDashboard() {
     try {
       const res: any = await api.applySettings(settings);
       if (res.success) {
-        // eslint-disable-next-line no-alert
         alert(t('gpu.settings_applied'));
       } else {
-        // eslint-disable-next-line no-alert
         alert(t('gpu.apply_failed') + '\n' + Object.entries(res.errors || {}).map(([k, v]) => `${k}: ${v}`).join('\n'));
       }
     } catch (e: any) {
-      // eslint-disable-next-line no-alert
       alert(e.message || t('gpu.apply_failed'));
     } finally {
       setApplying(false);
@@ -119,10 +116,8 @@ export function GpuDashboard() {
     if (!window.confirm(t('gpu.reset_confirm'))) return;
     try {
       await api.resetSettings(selectedGpu);
-      // eslint-disable-next-line no-alert
       alert(t('gpu.reset_done'));
     } catch (e: any) {
-      // eslint-disable-next-line no-alert
       alert(e.message || t('gpu.apply_failed'));
     }
   };

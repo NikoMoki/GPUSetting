@@ -24,8 +24,11 @@ builder.WebHost.UseUrls($"http://{bindAddress}:{port}");
 
 builder.Services.AddSingleton<DatabaseContext>(sp =>
 {
-    var dbPath = builder.Configuration.GetValue<string>("Companion:DatabasePath")
-                 ?? Environment.ExpandEnvironmentVariables("%LOCALAPPDATA%\\GPUSetting\\companion.db");
+    var configuredPath = builder.Configuration.GetValue<string>("Companion:DatabasePath");
+    var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    var dbPath = string.IsNullOrWhiteSpace(configuredPath)
+        ? Path.Combine(localAppData, "GPUSetting", "companion.db")
+        : configuredPath.Replace("%LOCALAPPDATA%", localAppData, StringComparison.OrdinalIgnoreCase);
     return new DatabaseContext(dbPath);
 });
 
@@ -47,9 +50,25 @@ builder.Services.AddSingleton<BenchmarkRepository>();
 builder.Services.AddSingleton<ModelRepository>();
 builder.Services.AddSingleton<AppSettingRepository>();
 
-builder.Services.AddControllers();
+builder.Services.AddControllers()
+    .AddJsonOptions(options =>
+    {
+        options.JsonSerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
+        options.JsonSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
+    });
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("GpuSettingFrontend", policy =>
+        policy.WithOrigins(
+            "http://127.0.0.1:47123",
+            "http://localhost:47123",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173")
+            .AllowAnyHeader()
+            .AllowAnyMethod());
+});
 
 var app = builder.Build();
 
@@ -58,6 +77,8 @@ if (app.Environment.IsDevelopment())
     app.UseSwagger();
     app.UseSwaggerUI();
 }
+
+app.UseCors("GpuSettingFrontend");
 
 // Security middleware: enforce local-only and origin validation.
 app.Use(async (context, next) =>
@@ -77,7 +98,10 @@ app.Use(async (context, next) =>
 
     // Telemetry WebSocket and public info endpoints do not require a token.
     var path = context.Request.Path.Value ?? string.Empty;
-    bool isPublic = path == "/api/health" || path == "/api/token" || path == "/api/ws";
+    bool isPublic = path == "/api/health"
+        || path == "/api/token"
+        || path == "/api/ws"
+        || (path.StartsWith("/api/model/", StringComparison.OrdinalIgnoreCase) && path.EndsWith("/file", StringComparison.OrdinalIgnoreCase));
 
     if (!isPublic)
     {

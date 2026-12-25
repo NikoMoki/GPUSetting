@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Windows 10 or Windows 11
-- .NET 9 SDK (`dotnet --version` should show 9.0.x)
+- .NET 10 SDK (`dotnet --version` should show 10.0.x)
 - Node.js 18+ and npm (`node --version`, `npm --version`)
 - (Optional) Inno Setup Compiler 6+ for building the Windows installer (.exe)
   - Download: https://jrsoftware.org/isinfo.php
@@ -13,7 +13,7 @@
 ```
 GPUSetting/
   frontend/            React + Vite + TypeScript + Tailwind frontend
-  companion/           .NET 9 Windows Companion (C#)
+  companion/           .NET 10 Windows Companion (C#)
     Companion.API/     ASP.NET Core local API + WebSocket
     Companion.Hardware/ GPU hardware adapters (NVIDIA, AMD, Intel, Mock)
     Companion.Monitoring/ Telemetry polling service
@@ -48,7 +48,7 @@ dotnet test companion/Companion.Tests/Companion.Tests.csproj -c Release
 ```
 
 This produces a self-contained `win-x64` publish folder at:
-`companion/Companion.API/bin/Release/net9.0-windows/win-x64/publish`
+`companion/Companion.API/bin/Release/net10.0-windows/win-x64/publish`
 
 The Companion binds only to `127.0.0.1:47123` by default and never exposes
 hardware-control endpoints to remote networks.
@@ -87,7 +87,7 @@ Open `http://localhost:5173`. The frontend proxies `/api` to the Companion at
 Install Inno Setup Compiler, then compile `installer/install.iss`. The script
 expects:
 
-- The published Companion at `companion/Companion.API/bin/Release/net9.0-windows/win-x64/publish`
+- The published Companion at `companion/Companion.API/bin/Release/net10.0-windows/win-x64/publish`
 - The frontend build at `frontend/dist/`
 
 Output: `installer/output/GPUSetting-Setup-1.0.0.exe`

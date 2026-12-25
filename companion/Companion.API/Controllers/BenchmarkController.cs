@@ -23,13 +23,45 @@ public class BenchmarkController : ControllerBase
 
     [HttpPost("run")]
     public IActionResult Run([FromBody] BenchmarkConfiguration config)
-    {
-        if (_engine.IsRunning)
-            return BadRequest(new { error = "A benchmark is already running." });
+        => BadRequest(new
+        {
+            error = "Use POST /api/benchmark/start, submit measured frames, then POST /api/benchmark/complete."
+        });
 
+    [HttpPost("start")]
+    public IActionResult Start([FromBody] BenchmarkConfiguration config)
+    {
         try
         {
-            var result = _engine.Run(config);
+            var result = _engine.Start(config);
+            return Ok(result);
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    [HttpPost("frames")]
+    public IActionResult AddFrames([FromBody] BenchmarkFrameRequest request)
+    {
+        try
+        {
+            _engine.AddFrameSamples(request.Frames ?? Array.Empty<BenchmarkFrameSample>());
+            return Ok(new { accepted = true });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    [HttpPost("complete")]
+    public IActionResult Complete([FromBody] BenchmarkCompleteRequest request)
+    {
+        try
+        {
+            var result = _engine.Complete(request.Cancelled);
             return Ok(result);
         }
         catch (Exception ex)
@@ -78,3 +110,5 @@ public class BenchmarkController : ControllerBase
 }
 
 public record CompareRequest(string[]? Ids);
+public record BenchmarkFrameRequest(BenchmarkFrameSample[]? Frames);
+public record BenchmarkCompleteRequest(bool Cancelled = false);

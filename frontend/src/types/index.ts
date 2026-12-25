@@ -128,6 +128,7 @@ export interface BenchmarkResult {
   name: string;
   mode: string;
   gpuId: string;
+  modelId?: string;
   gpuInfo?: GpuInfo;
   sceneId: string;
   qualityPreset: string;
@@ -184,10 +185,17 @@ export interface ComparisonDelta {
   units?: string;
 }
 
+export interface BenchmarkComparisonResponse {
+  results: BenchmarkResult[];
+  comparisons: ComparisonDelta[][];
+  compatibility: string[][];
+}
+
 export interface BenchmarkConfiguration {
   name: string;
   mode: 'Standard' | 'Custom';
   sceneId: string;
+  modelId?: string;
   qualityPreset: string;
   resolutionWidth: number;
   resolutionHeight: number;

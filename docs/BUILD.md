@@ -34,10 +34,7 @@ From the repository root:
 # Build all companion projects
 dotnet build companion/Companion.sln -c Release
 
-# Or build individual projects
-dotnet build companion/Companion.API/Companion.API.csproj -c Release
-
-# Run the unit tests
+# Run the complete test project
 dotnet test companion/Companion.Tests/Companion.Tests.csproj -c Release
 ```
 
@@ -57,7 +54,9 @@ hardware-control endpoints to remote networks.
 
 ```powershell
 cd frontend
-npm install
+npm ci
+npx tsc --noEmit
+npm run lint
 npm run build
 ```
 
@@ -78,22 +77,25 @@ routes from the same loopback origin.
 
 ## 4. Run the application (development)
 
-Start the Companion:
+Build the frontend first so the Companion can open its local UI with a
+one-time browser bootstrap:
 
 ```powershell
-cd companion
-dotnet run --project Companion.API/Companion.API.csproj
+npm run build --prefix frontend
+$env:Companion__OpenBrowser = "true"
+dotnet run --project companion/Companion.API/Companion.API.csproj
 ```
 
-Start the frontend dev server:
+The Companion launches the local UI and establishes the browser session.
+To use Vite hot reload after that, keep the same browser session and open the
+Vite server on the same loopback host:
 
 ```powershell
-cd frontend
-npm run dev
+npm run dev --prefix frontend -- --host 127.0.0.1
 ```
 
-Open `http://localhost:5173`. The frontend proxies `/api` to the Companion at
-`http://127.0.0.1:47123`.
+Navigate to `http://127.0.0.1:5173`; Vite proxies `/api` to the Companion.
+Opening Vite directly in a fresh browser session will not authorize it.
 
 ## 5. Build the Windows installer (Inno Setup)
 
@@ -105,29 +107,19 @@ expects:
 
 Output: `installer/output/GPUSetting-Setup-1.0.0.exe`
 
-## 6. Project stages (per specification)
-
-1. Architecture and project structure — done
-2. Frontend foundation and navigation — done
-3. Local Companion and communication API — done
-4. GPU detection and monitoring — done
-5. GPU controls and profiles — done
-6. 3D model management — done
-7. Graphics settings and Preview — done
-8. Benchmark — done
-9. Result storage and comparison — done
-10. Localization — done (en, de, ru)
-11. Security and reliability checks — done
-12. Tests and documentation — done
-13. Windows installer — done (install.iss)
-
 ## Notes
 
-- The hardware adapters use Windows WMI for detection. Real-time telemetry
-  (temperature, clocks, power, fan) requires the vendor management interface
-  (NVML / ADL / Intel). When unavailable, capabilities are reported as
-  `Unsupported` or `Unavailable` honestly — no fake values are produced.
+- Hardware detection uses Windows hardware enumeration. Vendor telemetry
+  (temperature, clocks, power, fan) and configuration require real vendor
+  interfaces and are unavailable unless reported as supported by an adapter.
+  Do not treat GPU detection as proof of vendor API integration.
 - A clearly-labelled `MockGpuAdapter` is registered for development and testing
   only. It is never presented to the user as real hardware.
 - SQLite is used for profiles, graphics profiles, benchmark results, models and
   app settings.
+- The benchmark records browser renderer frame intervals, actual drawing-buffer
+  dimensions and available GPU telemetry. Frame intervals are not direct GPU
+  execution-time measurements.
+- The browser bootstrap is one-use and short-lived; it is exchanged for an
+  HttpOnly, SameSite cookie. This protects the local API from hostile web
+  origins, not from a process already running as the same Windows user.

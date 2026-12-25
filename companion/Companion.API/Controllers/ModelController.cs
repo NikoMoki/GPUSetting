@@ -1,8 +1,7 @@
-using Companion.Storage;
+using Companion.API;
 using Companion.Storage.Models;
 using Companion.Storage.Repositories;
 using Microsoft.AspNetCore.Mvc;
-using System.Text.RegularExpressions;
 
 namespace Companion.API.Controllers;
 
@@ -10,237 +9,308 @@ namespace Companion.API.Controllers;
 [Route("api/[controller]")]
 public class ModelController : ControllerBase
 {
-    private readonly ModelRepository _repository;
+    private static readonly HashSet<string> ModelExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".glb", ".gltf", ".obj"
+    };
+    private static readonly HashSet<string> TextureExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tga", ".ktx2"
+    };
 
-    public ModelController(ModelRepository repository) => _repository = repository;
+    private readonly ModelRepository _repository;
+    private readonly ModelStorageService _storage;
+    private readonly ILogger<ModelController> _logger;
+
+    public ModelController(
+        ModelRepository repository,
+        ModelStorageService storage,
+        ILogger<ModelController> logger)
+    {
+        _repository = repository;
+        _storage = storage;
+        _logger = logger;
+    }
 
     [HttpGet]
-    public IActionResult GetAll() => Ok(_repository.GetAll());
+    public IActionResult GetAll() => Ok(_repository.GetAll().Select(PublicModel));
 
     [HttpGet("{id}")]
     public IActionResult GetById(string id)
     {
-        var m = _repository.GetById(id);
-        return m == null ? NotFound(new { error = "Model not found." }) : Ok(m);
+        if (!IsModelId(id)) return NotFound();
+        var model = _repository.GetById(id);
+        return model == null ? NotFound(new { error = "Model not found." }) : Ok(PublicModel(model));
     }
 
     [HttpPost("upload")]
     [RequestSizeLimit(500 * 1024 * 1024)]
     [Consumes("multipart/form-data")]
-    public async Task<IActionResult> Upload([FromForm] IFormFile file)
-    {
-        if (file == null || file.Length == 0)
-            return BadRequest(new { error = "No model file was provided." });
-
-        var extension = Path.GetExtension(file.FileName).TrimStart('.').ToLowerInvariant();
-        var allowed = new[] { "glb", "gltf", "obj" };
-        if (!allowed.Contains(extension))
-            return BadRequest(new { error = $"Unsupported format '{extension}'. Supported: glb, gltf, obj." });
-
-        var safeName = Regex.Replace(Path.GetFileNameWithoutExtension(file.FileName), @"[^a-zA-Z0-9_-]", "_");
-        if (string.IsNullOrWhiteSpace(safeName)) safeName = "model";
-
-        var modelId = Guid.NewGuid().ToString("N");
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var modelDirectory = Path.Combine(localAppData, "GPUSetting", "models", modelId);
-        Directory.CreateDirectory(modelDirectory);
-
-        var storedName = $"{safeName}.{extension}";
-        var storedPath = Path.Combine(modelDirectory, storedName);
-        await using (var stream = System.IO.File.Create(storedPath))
-        {
-            await file.CopyToAsync(stream);
-        }
-
-        var model = new ModelInfo
-        {
-            Id = modelId,
-            Name = file.FileName,
-            FilePath = storedPath,
-            Format = extension,
-            FileSizeBytes = file.Length,
-            HasTextures = extension != "obj",
-            ImportedAt = DateTime.UtcNow
-        };
-        _repository.Add(model);
-
-        model.FilePath = $"/api/model/{model.Id}/file";
-        return Ok(model);
-    }
+    public Task<IActionResult> Upload(
+        [FromForm] IFormFile file,
+        CancellationToken cancellationToken) =>
+        UploadFilesCore(new[] { file }, file, cancellationToken);
 
     [HttpPost("upload-files")]
     [RequestSizeLimit(500 * 1024 * 1024)]
     [Consumes("multipart/form-data")]
-    public async Task<IActionResult> UploadFiles([FromForm] IFormFileCollection files)
+    public Task<IActionResult> UploadFiles(
+        [FromForm] IFormFileCollection files,
+        CancellationToken cancellationToken)
     {
-        if (files == null || files.Count == 0)
-            return BadRequest(new { error = "No model files were provided." });
+        var main = files?.FirstOrDefault(file => ModelExtensions.Contains(Path.GetExtension(file.FileName)));
+        return UploadFilesCore(
+            files == null ? Array.Empty<IFormFile>() : files.ToArray(),
+            main,
+            cancellationToken);
+    }
 
-        var main = files.FirstOrDefault(f =>
-        {
-            var ext = Path.GetExtension(f.FileName).TrimStart('.').ToLowerInvariant();
-            return ext is "glb" or "gltf" or "obj";
-        });
-        if (main == null)
-            return BadRequest(new { error = "The upload must include a GLB, GLTF, or OBJ file." });
+    private async Task<IActionResult> UploadFilesCore(
+        IReadOnlyCollection<IFormFile> files,
+        IFormFile? main,
+        CancellationToken cancellationToken)
+    {
+        if (files.Count == 0 || main == null)
+            return BadRequest(new { error = "The upload must include a GLB, GLTF, or OBJ model file." });
 
-        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "glb", "gltf", "obj", "bin", "mtl",
-            "png", "jpg", "jpeg", "bmp", "webp", "tga", "ktx2"
-        };
+        var storageId = ModelStorageService.NewStorageId();
         var modelId = Guid.NewGuid().ToString("N");
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var modelDirectory = Path.Combine(localAppData, "GPUSetting", "models", modelId);
-        Directory.CreateDirectory(modelDirectory);
-        string? mainStoredPath = null;
+        var uploads = new List<(IFormFile File, string RelativeName)>();
         long totalSize = 0;
-
-        foreach (var file in files)
+        string mainName;
+        try
         {
-            if (file.Length == 0)
-                return BadRequest(new { error = $"File '{file.FileName}' is empty." });
-            totalSize += file.Length;
-            if (totalSize > 500 * 1024 * 1024)
-                return BadRequest(new { error = "The model upload exceeds the 500 MB limit." });
+            mainName = GetUploadName(main, allowDirectories: true);
+            foreach (var file in files)
+            {
+                if (file.Length <= 0)
+                    return BadRequest(new { error = "Empty model resources are not allowed." });
+                totalSize += file.Length;
+                if (totalSize > 500L * 1024 * 1024)
+                    return BadRequest(new { error = "The model upload exceeds the 500 MB limit." });
 
-            var relativeName = Path.GetFileName(file.FileName);
-            var extension = Path.GetExtension(relativeName).TrimStart('.').ToLowerInvariant();
-            if (!allowed.Contains(extension))
-                return BadRequest(new { error = $"Unsupported model resource '{extension}'." });
+                var relativeName = GetUploadName(file, allowDirectories: true);
+                var resourceExtension = Path.GetExtension(relativeName);
+                if (!ModelExtensions.Contains(resourceExtension) &&
+                    !ModelStorageService.IsAllowedResourceExtension(resourceExtension))
+                    return BadRequest(new { error = $"Unsupported model resource '{resourceExtension}'." });
+                uploads.Add((file, relativeName));
+            }
 
-            var safeName = Regex.Replace(Path.GetFileNameWithoutExtension(relativeName), @"[^a-zA-Z0-9_-]", "_");
-            var storedName = $"{safeName}.{extension}";
-            var storedPath = Path.Combine(modelDirectory, storedName);
-            await using (var stream = System.IO.File.Create(storedPath))
-                await file.CopyToAsync(stream);
+            if (!uploads.Any(upload => ReferenceEquals(upload.File, main)))
+                return BadRequest(new { error = "The main model file is not part of the upload." });
 
-            if (ReferenceEquals(file, main))
-                mainStoredPath = storedPath;
+            await _storage.SaveFilesAsync(storageId, uploads, cancellationToken);
+        }
+        catch (InvalidDataException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "Model upload failed for model {ModelId}.", modelId);
+            return Problem(statusCode: StatusCodes.Status500InternalServerError, title: "Model upload failed.");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogError(ex, "Model upload failed for model {ModelId}.", modelId);
+            return Problem(statusCode: StatusCodes.Status500InternalServerError, title: "Model upload failed.");
         }
 
-        if (mainStoredPath == null)
-            return BadRequest(new { error = "The main model file was not stored." });
-
-        var format = Path.GetExtension(main.FileName).TrimStart('.').ToLowerInvariant();
+        var extension = Path.GetExtension(mainName);
         var model = new ModelInfo
         {
             Id = modelId,
-            Name = main.FileName,
-            FilePath = mainStoredPath,
-            Format = format,
+            Name = Path.GetFileName(mainName),
+            StorageId = storageId,
+            MainFileName = mainName,
+            Format = extension.TrimStart('.').ToLowerInvariant(),
             FileSizeBytes = main.Length,
-            HasTextures = files.Any(f =>
-            {
-                var ext = Path.GetExtension(f.FileName).TrimStart('.').ToLowerInvariant();
-                return ext is "png" or "jpg" or "jpeg" or "bmp" or "webp" or "tga" or "ktx2";
-            }),
+            HasTextures = uploads.Any(upload => TextureExtensions.Contains(Path.GetExtension(upload.RelativeName))),
             ImportedAt = DateTime.UtcNow
         };
-        _repository.Add(model);
-        model.FilePath = $"/api/model/{model.Id}/file";
-        return Ok(model);
+
+        try
+        {
+            _repository.Add(model);
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException ex)
+        {
+            _logger.LogError(ex, "Could not save metadata for uploaded model {ModelId}.", modelId);
+            _storage.DeleteModel(storageId);
+            return Problem(statusCode: StatusCodes.Status500InternalServerError, title: "Model metadata could not be saved.");
+        }
+
+        return Ok(PublicModel(model));
     }
 
     [HttpGet("{id}/file")]
     public IActionResult DownloadFile(string id)
     {
+        if (!IsModelId(id)) return NotFound();
         var model = _repository.GetById(id);
         if (model == null) return NotFound();
 
-        if (!System.IO.File.Exists(model.FilePath))
-            return NotFound(new { error = "The imported model file is missing." });
-
-        var contentType = model.Format switch
+        try
         {
-            "gltf" => "model/gltf+json",
-            "glb" => "model/gltf-binary",
-            "obj" => "text/plain",
-            _ => "application/octet-stream"
-        };
-        return PhysicalFile(model.FilePath, contentType);
+            return PhysicalFile(_storage.ResolveMainFile(model), ContentType(model.Format));
+        }
+        catch (InvalidDataException)
+        {
+            return NotFound(new { error = "The model file is unavailable." });
+        }
+        catch (FileNotFoundException)
+        {
+            return NotFound(new { error = "The model file is unavailable." });
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "Could not access model file for model {ModelId}.", id);
+            return Conflict(new { error = "The model file is unavailable." });
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogError(ex, "Could not access model file for model {ModelId}.", id);
+            return Conflict(new { error = "The model file is unavailable." });
+        }
     }
 
     [HttpGet("{id}/resource/{*relativePath}")]
     public IActionResult DownloadResource(string id, string relativePath)
     {
+        if (!IsModelId(id)) return NotFound();
         var model = _repository.GetById(id);
         if (model == null) return NotFound();
-        if (string.IsNullOrWhiteSpace(relativePath) || relativePath.Contains(".."))
-            return BadRequest(new { error = "Invalid model resource path." });
 
-        var directory = Path.GetDirectoryName(model.FilePath);
-        if (string.IsNullOrWhiteSpace(directory)) return NotFound();
-        var fullPath = Path.GetFullPath(Path.Combine(directory, relativePath.Replace('/', Path.DirectorySeparatorChar)));
-        var root = Path.GetFullPath(directory) + Path.DirectorySeparatorChar;
-        if (!fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !System.IO.File.Exists(fullPath))
-            return NotFound(new { error = "Model resource not found." });
-
-        var extension = Path.GetExtension(fullPath).ToLowerInvariant();
-        var contentType = extension switch
+        try
         {
-            ".png" => "image/png",
-            ".jpg" or ".jpeg" => "image/jpeg",
-            ".bmp" => "image/bmp",
-            ".webp" => "image/webp",
-            ".tga" => "image/x-tga",
-            ".ktx2" => "image/ktx2",
-            ".bin" => "application/octet-stream",
-            ".mtl" => "text/plain",
-            ".gltf" => "model/gltf+json",
-            ".glb" => "model/gltf-binary",
-            ".obj" => "text/plain",
-            _ => "application/octet-stream"
-        };
-        return PhysicalFile(fullPath, contentType);
+            var path = _storage.ResolveResource(model.StorageId, relativePath);
+            return PhysicalFile(path, ContentType(Path.GetExtension(path)));
+        }
+        catch (InvalidDataException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (FileNotFoundException)
+        {
+            return NotFound(new { error = "The model resource is unavailable." });
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "Could not access a resource for model {ModelId}.", id);
+            return Conflict(new { error = "The model resource is unavailable." });
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogError(ex, "Could not access a resource for model {ModelId}.", id);
+            return Conflict(new { error = "The model resource is unavailable." });
+        }
     }
 
     [HttpGet("{id}/{*relativePath}")]
     public IActionResult DownloadRelativeResource(string id, string relativePath)
     {
-        if (relativePath.Equals("file", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(relativePath, "file", StringComparison.OrdinalIgnoreCase))
             return DownloadFile(id);
         return DownloadResource(id, relativePath);
     }
 
-    [HttpPost]
-    public IActionResult Add([FromBody] ModelInfo model)
-    {
-        if (string.IsNullOrWhiteSpace(model.Name))
-            return BadRequest(new { error = "Model name is required." });
-        if (string.IsNullOrWhiteSpace(model.FilePath))
-            return BadRequest(new { error = "Model file path is required." });
-        var allowed = new[] { "glb", "gltf", "obj" };
-        if (!allowed.Contains(model.Format.ToLowerInvariant()))
-            return BadRequest(new { error = $"Unsupported format '{model.Format}'. Supported: glb, gltf, obj." });
-        if (Path.IsPathRooted(model.FilePath))
-            return BadRequest(new { error = "Client-provided absolute file paths are not allowed." });
-        _repository.Add(model);
-        return Ok(model);
-    }
-
     [HttpPut("{id}")]
-    public IActionResult Update(string id, [FromBody] ModelInfo model)
+    public IActionResult Update(string id, [FromBody] ModelInfo update)
     {
-        if (id != model.Id) return BadRequest(new { error = "ID mismatch." });
-        try { _repository.Update(model); return Ok(model); }
-        catch (KeyNotFoundException) { return NotFound(new { error = "Model not found." }); }
+        if (!IsModelId(id) || id != update.Id)
+            return BadRequest(new { error = "Invalid model ID." });
+        if (string.IsNullOrWhiteSpace(update.Name) || update.Name.Length > 256)
+            return BadRequest(new { error = "Model name must contain 1 to 256 characters." });
+
+        var model = _repository.GetById(id);
+        if (model == null) return NotFound(new { error = "Model not found." });
+        model.Name = update.Name;
+
+        try
+        {
+            _repository.Update(model);
+            return Ok(PublicModel(model));
+        }
+        catch (KeyNotFoundException)
+        {
+            return NotFound(new { error = "Model not found." });
+        }
     }
 
     [HttpDelete("{id}")]
     public IActionResult Delete(string id)
     {
+        if (!IsModelId(id)) return NotFound();
         var model = _repository.GetById(id);
-        if (model != null)
+        if (model == null) return NoContent();
+
+        try
         {
-            var directory = Path.GetDirectoryName(model.FilePath);
-            if (!string.IsNullOrWhiteSpace(directory) &&
-                directory.Contains("GPUSetting", StringComparison.OrdinalIgnoreCase))
-            {
-                try { Directory.Delete(directory, true); } catch { }
-            }
+            _storage.DeleteModel(model.StorageId);
         }
+        catch (InvalidDataException)
+        {
+            return Conflict(new { error = "Model storage is unavailable." });
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "Could not remove model storage for model {ModelId}.", id);
+            return Conflict(new { error = "Model storage could not be safely removed." });
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogError(ex, "Could not remove model storage for model {ModelId}.", id);
+            return Conflict(new { error = "Model storage could not be safely removed." });
+        }
+
         _repository.Delete(id);
         return NoContent();
     }
+
+    private ModelInfo PublicModel(ModelInfo model)
+    {
+        var relativePath = string.Join(
+            '/',
+            model.MainFileName.Replace('\\', '/')
+                .Split('/', StringSplitOptions.RemoveEmptyEntries)
+                .Select(Uri.EscapeDataString));
+        model.FilePath = relativePath.Length == 0
+            ? $"/api/model/{model.Id}/file"
+            : $"/api/model/{model.Id}/{relativePath}";
+        model.PreviewImagePath = null;
+        return model;
+    }
+
+    private static string GetUploadName(IFormFile file, bool allowDirectories)
+    {
+        var name = file.FileName.Replace('\\', '/');
+        if (!allowDirectories)
+            name = name[(name.LastIndexOf('/') + 1)..];
+        else if (name.StartsWith('/') || (name.Length >= 2 && name[1] == ':'))
+            throw new InvalidDataException("Rooted upload paths are not allowed.");
+
+        if (string.IsNullOrWhiteSpace(name))
+            throw new InvalidDataException("A model resource name is required.");
+        return name;
+    }
+
+    private static bool IsModelId(string id) =>
+        id.Length == 32 && id.All(Uri.IsHexDigit);
+
+    private static string ContentType(string extensionOrFormat) =>
+        extensionOrFormat.TrimStart('.').ToLowerInvariant() switch
+        {
+            "gltf" => "model/gltf+json",
+            "glb" => "model/gltf-binary",
+            "obj" or "mtl" => "text/plain",
+            "png" => "image/png",
+            "jpg" or "jpeg" => "image/jpeg",
+            "bmp" => "image/bmp",
+            "webp" => "image/webp",
+            "tga" => "image/x-tga",
+            "ktx2" => "image/ktx2",
+            "bin" => "application/octet-stream",
+            _ => "application/octet-stream"
+        };
 }

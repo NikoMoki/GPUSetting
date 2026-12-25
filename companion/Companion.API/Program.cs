@@ -8,6 +8,8 @@ using Companion.Security;
 using Companion.Storage;
 using Companion.Storage.Repositories;
 using Microsoft.Extensions.FileProviders;
+using System.ComponentModel;
+using System.Diagnostics;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -46,6 +48,7 @@ builder.Services.AddSingleton(sp => new GraphicsProfileService(
     sp.GetRequiredService<GraphicsProfileRepository>()));
 builder.Services.AddSingleton<BenchmarkEngine>();
 builder.Services.AddSingleton<LocalAccessTokenService>();
+builder.Services.AddSingleton<BootstrapSecretService>();
 builder.Services.AddSingleton<OriginValidator>();
 
 // Repositories (scoped per request is fine; singleton ok for this local app)
@@ -53,6 +56,7 @@ builder.Services.AddSingleton<GpuProfileRepository>();
 builder.Services.AddSingleton<GraphicsProfileRepository>();
 builder.Services.AddSingleton<BenchmarkRepository>();
 builder.Services.AddSingleton<ModelRepository>();
+builder.Services.AddSingleton<ModelStorageService>();
 builder.Services.AddSingleton<AppSettingRepository>();
 
 builder.Services.AddControllers()
@@ -61,6 +65,8 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
         options.JsonSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
     });
+builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
+    options.MultipartBodyLengthLimit = 500L * 1024 * 1024);
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddCors(options =>
@@ -71,11 +77,15 @@ builder.Services.AddCors(options =>
             "http://localhost:47123",
             "http://127.0.0.1:5173",
             "http://localhost:5173")
+            .AllowCredentials()
             .AllowAnyHeader()
             .AllowAnyMethod());
 });
 
 var app = builder.Build();
+var bootstrapSecret = app.Services.GetRequiredService<BootstrapSecretService>().Create();
+app.Services.GetRequiredService<ModelStorageService>()
+    .MigrateLegacyModels(app.Services.GetRequiredService<ModelRepository>());
 
 var frontendDirectories = new[]
 {
@@ -126,32 +136,45 @@ app.Use(async (context, next) =>
         return;
     }
 
-    // Telemetry WebSocket and public info endpoints do not require a token.
     var path = context.Request.Path.Value ?? string.Empty;
     if (!path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) && path != "/api")
     {
         await next();
         return;
     }
-    bool isPublic = path == "/api/health"
-        || path == "/api/token"
-        || path == "/api/ws"
-        || (path.StartsWith("/api/model/", StringComparison.OrdinalIgnoreCase) && path.EndsWith("/file", StringComparison.OrdinalIgnoreCase));
+    var isHealthCheck = HttpMethods.IsGet(context.Request.Method)
+        && path.Equals("/api/health", StringComparison.OrdinalIgnoreCase);
+    var isBootstrap = HttpMethods.IsPost(context.Request.Method)
+        && path.Equals("/api/session/bootstrap", StringComparison.OrdinalIgnoreCase);
 
-    if (!isPublic)
+    if (!isHealthCheck && !isBootstrap)
     {
-        if (!originValidator.IsOriginAllowed(origin))
+        if (!string.IsNullOrWhiteSpace(origin) && !originValidator.IsOriginAllowed(origin))
         {
             context.Response.StatusCode = 403;
             await context.Response.WriteAsync("Forbidden: origin not allowed.");
             return;
         }
-        var token = context.Request.Headers["X-Access-Token"].FirstOrDefault();
-        if (!tokenService.ValidateToken(token))
+        var token = context.Request.Cookies["gpust_session"];
+        if (!tokenService.TryValidateToken(token, out var expiresAt))
         {
+            context.Response.Cookies.Delete("gpust_session", SessionCookieOptions(context.Request.IsHttps));
             context.Response.StatusCode = 401;
-            await context.Response.WriteAsync("Unauthorized: valid access token required.");
+            await context.Response.WriteAsync("Unauthorized: a valid local session is required.");
             return;
+        }
+
+        if (!path.Equals("/api/session/revoke", StringComparison.OrdinalIgnoreCase) &&
+            !path.Equals("/api/ws", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Response.OnStarting(() =>
+            {
+                var options = SessionCookieOptions(context.Request.IsHttps);
+                options.Expires = new DateTimeOffset(expiresAt, TimeSpan.Zero);
+                options.MaxAge = expiresAt - DateTime.UtcNow;
+                context.Response.Cookies.Append("gpust_session", token!, options);
+                return Task.CompletedTask;
+            });
         }
     }
 
@@ -162,14 +185,38 @@ app.MapControllers();
 
 app.MapGet("/api/health", () => Results.Ok(new { status = "ok", local = true }));
 
-// Issue a short-lived access token to the local frontend.
-app.MapPost("/api/token", (HttpContext context, LocalAccessTokenService tokens, OriginValidator origins) =>
+// A one-time launch secret is required in addition to the browser Origin.
+app.MapPost("/api/session/bootstrap", async (
+    HttpContext context,
+    BootstrapSecretService bootstrap,
+    LocalAccessTokenService tokens,
+    OriginValidator origins) =>
 {
     var origin = context.Request.Headers["Origin"].FirstOrDefault();
     if (!origins.IsOriginAllowed(origin))
-        return Results.Json(new { error = "Forbidden: origin not allowed." }, statusCode: 403);
+        return Results.Json(new { error = "Forbidden: origin not allowed." }, statusCode: StatusCodes.Status403Forbidden);
+    var request = await context.Request.ReadFromJsonAsync<BootstrapRequest>();
+    if (!bootstrap.Consume(request?.Secret))
+        return Results.Json(
+            new { error = "The launch authorization is invalid or expired." },
+            statusCode: StatusCodes.Status401Unauthorized);
+
     var token = tokens.IssueToken();
-    return Results.Ok(new { token, expires_in_minutes = 10 });
+    if (!tokens.TryValidateToken(token, out var expiresAt))
+        return Results.Problem(statusCode: StatusCodes.Status500InternalServerError, title: "Could not create a local session.");
+
+    var cookieOptions = SessionCookieOptions(context.Request.IsHttps);
+    cookieOptions.Expires = new DateTimeOffset(expiresAt, TimeSpan.Zero);
+    cookieOptions.MaxAge = expiresAt - DateTime.UtcNow;
+    context.Response.Cookies.Append("gpust_session", token, cookieOptions);
+    return Results.Ok(new { expires_at = expiresAt });
+});
+
+app.MapPost("/api/session/revoke", (HttpContext context, LocalAccessTokenService tokens) =>
+{
+    tokens.RevokeToken(context.Request.Cookies["gpust_session"]);
+    context.Response.Cookies.Delete("gpust_session", SessionCookieOptions(context.Request.IsHttps));
+    return Results.NoContent();
 });
 
 // WebSocket endpoint for real-time telemetry.
@@ -184,16 +231,6 @@ app.MapGet("/api/ws", async (HttpContext context,
     }
 
     using var webSocket = await context.WebSockets.AcceptWebSocketAsync();
-    var tokenService = context.RequestServices.GetRequiredService<LocalAccessTokenService>();
-    var originValidator = context.RequestServices.GetRequiredService<OriginValidator>();
-
-    var origin = context.Request.Headers["Origin"].FirstOrDefault();
-    var token = context.Request.Query["token"].FirstOrDefault();
-    if (!originValidator.IsOriginAllowed(origin) || !tokenService.ValidateToken(token))
-    {
-        await webSocket.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation, "Unauthorized", CancellationToken.None);
-        return;
-    }
 
     using var cts = new CancellationTokenSource();
     var sendBuffer = new byte[4096];
@@ -253,4 +290,39 @@ if (frontendDirectory != null)
     });
 }
 
+var openBrowser = builder.Configuration.GetValue<bool?>("Companion:OpenBrowser")
+    ?? !app.Environment.IsDevelopment();
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    if (!openBrowser || frontendDirectory == null) return;
+
+    var browserHost = bindAddress.Contains(':') ? $"[{bindAddress}]" : bindAddress;
+    var launchUri = $"http://{browserHost}:{port}/#bootstrap={Uri.EscapeDataString(bootstrapSecret)}";
+    try
+    {
+        Process.Start(new ProcessStartInfo(launchUri) { UseShellExecute = true });
+    }
+    catch (Win32Exception ex)
+    {
+        app.Logger.LogError(ex, "Could not launch the GPUSetting UI in the default browser.");
+    }
+    catch (InvalidOperationException ex)
+    {
+        app.Logger.LogError(ex, "Could not launch the GPUSetting UI in the default browser.");
+    }
+});
+
 app.Run();
+
+static CookieOptions SessionCookieOptions(bool secure) => new()
+{
+    HttpOnly = true,
+    Secure = secure,
+    SameSite = SameSiteMode.Strict,
+    Path = "/api",
+    IsEssential = true
+};
+
+public sealed record BootstrapRequest(string? Secret);
+
+public partial class Program { }

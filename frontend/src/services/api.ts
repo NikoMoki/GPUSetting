@@ -9,7 +9,7 @@ import type {
   BenchmarkResult,
   BenchmarkConfiguration,
   ModelInfo,
-  ComparisonDelta,
+  BenchmarkComparisonResponse,
 } from '@/types';
 
 const getBaseUrl = () => {
@@ -23,32 +23,17 @@ const getBaseUrl = () => {
 
 async function request(path: string, opts: RequestInit = {}) {
   const base = getBaseUrl();
-  const origin = base || window.location.origin;
-  const makeRequest = async (retryToken: string | null) => {
+  const makeRequest = async () => {
     const headers = new Headers(opts.headers as HeadersInit);
-    headers.set('Content-Type', 'application/json');
-    if (retryToken) headers.set('X-Access-Token', retryToken);
-    headers.set('Origin', origin);
-    return fetch(`${base}${path}`, { ...opts, headers });
+    if (opts.body && !(opts.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return fetch(`${base}${path}`, { ...opts, headers, credentials: 'include' });
   };
 
-  let token = localStorage.getItem('gpust:token');
-  let res = await makeRequest(token);
+  const res = await makeRequest();
   if (res.status === 401) {
-    const tokenResponse = await fetch(`${base}/api/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: origin },
-    });
-    if (!tokenResponse.ok)
-      throw new Error('Unable to authorize with the local Companion.');
-    const tokenData = await tokenResponse.json();
-    const issuedToken = String(tokenData.token);
-    token = issuedToken;
-    localStorage.setItem('gpust:token', issuedToken);
-    res = await makeRequest(token);
-  }
-  if (res.status === 401) {
-    throw new Error('Unauthorized: obtain a fresh access token.');
+    throw new Error('The local session is unavailable. Restart GPUSetting to authorize this browser.');
   }
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -63,15 +48,6 @@ export const api = {
     const base = getBaseUrl();
     const res = await fetch(`${base}/api/health`);
     return res.ok ? res.json() : { status: 'unknown' };
-  },
-
-  async getToken() {
-    const base = getBaseUrl();
-    const res = await fetch(`${base}/api/token`, { method: 'POST' });
-    if (!res.ok) throw new Error('Failed to obtain access token.');
-    const data = await res.json();
-    localStorage.setItem('gpust:token', data.token);
-    return data.token;
   },
 
   async detectGpus(): Promise<GpuInfo[]> {
@@ -212,10 +188,20 @@ export const api = {
       body: JSON.stringify(config),
     });
   },
-  async submitBenchmarkFrames(frames: Array<{ fps?: number; frameTimeMs?: number }>): Promise<any> {
+  async submitBenchmarkFrames(
+    frames: Array<{ frameTimeMs?: number }>,
+    rendererMetadata: {
+      renderWidth: number;
+      renderHeight: number;
+      devicePixelRatio: number;
+      drawCalls: number;
+      triangleCount: number;
+      modelId: string | null;
+    }
+  ): Promise<any> {
     return request('/api/benchmark/frames', {
       method: 'POST',
-      body: JSON.stringify({ frames }),
+      body: JSON.stringify({ frames, rendererMetadata }),
     });
   },
   async completeBenchmark(cancelled = false): Promise<any> {
@@ -236,10 +222,7 @@ export const api = {
   async getBenchmarkTelemetry(id: string): Promise<any[]> {
     return request(`/api/benchmark/results/${encodeURIComponent(id)}/telemetry`);
   },
-  async compareBenchmarks(ids: string[]): Promise<{
-    results: BenchmarkResult[];
-    comparisons: ComparisonDelta[][];
-  }> {
+  async compareBenchmarks(ids: string[]): Promise<BenchmarkComparisonResponse> {
     return request('/api/benchmark/compare', {
       method: 'POST',
       body: JSON.stringify({ ids }),
@@ -264,16 +247,12 @@ export const api = {
   },
   async uploadModel(file: File): Promise<ModelInfo> {
     const base = getBaseUrl();
-    const token = localStorage.getItem('gpust:token');
     const form = new FormData();
     form.append('file', file);
-    const headers = new Headers();
-    if (token) headers.set('X-Access-Token', token);
-    headers.set('Origin', base || window.location.origin);
     const res = await fetch(`${base}/api/model/upload`, {
       method: 'POST',
-      headers,
       body: form,
+      credentials: 'include',
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
@@ -285,16 +264,14 @@ export const api = {
   },
   async uploadModelFiles(files: File[]): Promise<ModelInfo> {
     const base = getBaseUrl();
-    const token = localStorage.getItem('gpust:token');
     const form = new FormData();
-    files.forEach((file) => form.append('files', file));
-    const headers = new Headers();
-    if (token) headers.set('X-Access-Token', token);
-    headers.set('Origin', base || window.location.origin);
+    files.forEach((file) =>
+      form.append('files', file, file.webkitRelativePath || file.name)
+    );
     const res = await fetch(`${base}/api/model/upload-files`, {
       method: 'POST',
-      headers,
       body: form,
+      credentials: 'include',
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
@@ -328,3 +305,18 @@ export const api = {
     });
   },
 };
+
+export async function initializeLocalSession(): Promise<void> {
+  const secret = new URLSearchParams(window.location.hash.slice(1)).get('bootstrap');
+  if (!secret) return;
+
+  window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+  const response = await fetch(`${getBaseUrl()}/api/session/bootstrap`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ secret }),
+    credentials: 'include',
+  });
+  if (!response.ok)
+    throw new Error('GPUSetting could not authorize this browser. Restart the Companion and try again.');
+}

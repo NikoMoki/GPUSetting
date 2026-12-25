@@ -1,8 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
 import { OrbitControls, useGLTF } from '@react-three/drei';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { useLoader } from '@react-three/fiber';
+import {
+  DataTexture,
+  Mesh,
+  NearestFilter,
+  RepeatWrapping,
+  RGBAFormat,
+  UnsignedByteType,
+  type Material,
+  type Object3D,
+  Texture,
+} from 'three';
 import { t } from '@/i18n';
 import {
   Card,
@@ -17,7 +28,7 @@ import { ErrorState } from '@/components/ui/error';
 import { Loading } from '@/components/ui/loading';
 import { api } from '@/services/api';
 import { GRAPHICS_OPTIONS, type QualityPreset } from '@/constants';
-import type { ModelInfo, BenchmarkConfiguration } from '@/types';
+import type { BenchmarkConfiguration, BenchmarkResult, GpuInfo, ModelInfo } from '@/types';
 import { cn } from '@/lib/utils';
 
 export function TestingPage() {
@@ -32,9 +43,18 @@ export function TestingPage() {
     Object.fromEntries(GRAPHICS_OPTIONS.map((o) => [o.id, ['textures', 'shadows', 'aa'].includes(o.id)]))
   );
 
-  useEffect(() => {
-    api.getModels().then(setModels).catch(() => {});
+  const loadModels = useCallback(async () => {
+    try {
+      setError(null);
+      setModels(await api.getModels());
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : t('error.companion_not_running'));
+    }
   }, []);
+
+  useEffect(() => {
+    void loadModels();
+  }, [loadModels]);
 
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
@@ -49,8 +69,8 @@ export function TestingPage() {
       const added = await api.uploadModelFiles(files);
       setModels((m) => [...m, added]);
       setSelectedModel(added.id);
-    } catch (err: any) {
-      setError(err.message || t('error.invalid_model'));
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : t('error.invalid_model'));
     } finally {
       e.target.value = '';
     }
@@ -96,6 +116,7 @@ export function TestingPage() {
           setSelectedModel={setSelectedModel}
           onImport={handleImport}
           error={error}
+          onRetry={() => void loadModels()}
         />
       )}
       {tab === 'graphics' && (
@@ -136,14 +157,21 @@ function ModelLibrarySection({
   setSelectedModel,
   onImport,
   error,
+  onRetry,
 }: {
   models: ModelInfo[];
   selectedModel: string | null;
   setSelectedModel: (id: string | null) => void;
   onImport: (e: React.ChangeEvent<HTMLInputElement>) => void;
   error: string | null;
+  onRetry: () => void;
 }) {
-  if (error) return <ErrorState title={t('common.error')} description={error} onRetry={() => {}} />;
+  const directoryInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    directoryInputRef.current?.setAttribute('webkitdirectory', '');
+  }, []);
+
+  if (error) return <ErrorState title={t('common.error')} description={error} onRetry={onRetry} />;
   return (
     <div className="grid gap-6">
       <div className="lg:col-span-2">
@@ -166,8 +194,19 @@ function ModelLibrarySection({
                 <svg className="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
                 {t('testing.import_model')}
               </Button>
+              <Button variant="outline" onClick={() => directoryInputRef.current?.click()}>
+                {t('testing.import_model_folder')}
+              </Button>
               <Badge variant="secondary">{t('testing.preview_only_note')}</Badge>
             </div>
+            <input
+              ref={directoryInputRef}
+              type="file"
+              multiple
+              onChange={onImport}
+              className="sr-only"
+              aria-label={t('testing.import_model_folder')}
+            />
             {models.length === 0 ? (
               <div className="text-muted-foreground text-sm text-center py-8">
                 No models imported. Import a GLB, GLTF or OBJ model to begin.
@@ -494,67 +533,210 @@ function PreviewViewport({
 }
 
 function BenchmarkCaptureViewport({
+  mode,
   model,
+  modelId,
   durationSeconds,
   quality,
   resolution,
+  options,
   onComplete,
+  onRenderError,
 }: {
+  mode: 'Standard' | 'Custom';
   model: ModelInfo | null;
+  modelId: string | null;
   durationSeconds: number;
   quality: QualityPreset;
   resolution: { width: number; height: number };
-  onComplete: (frames: Array<{ fps: number; frameTimeMs: number }>) => void;
+  options: Record<string, boolean>;
+  onComplete: (
+    frames: Array<{ frameTimeMs: number }>,
+    metadata: {
+      renderWidth: number;
+      renderHeight: number;
+      devicePixelRatio: number;
+      durationSeconds: number;
+      drawCalls: number;
+      triangleCount: number;
+      modelId: string | null;
+    }
+  ) => void;
+  onRenderError: (error: Error) => void;
 }) {
-  const framesRef = useRef<Array<{ fps: number; frameTimeMs: number }>>([]);
+  const framesRef = useRef<Array<{ frameTimeMs: number }>>([]);
   const completedRef = useRef(false);
+  const previousFrameTimeRef = useRef<number | null>(null);
+  const startTimeRef = useRef<number | null>(null);
 
   const Capture = () => {
-    useFrame((state, delta) => {
+    useFrame((state) => {
       if (completedRef.current) return;
-      if (delta > 0) {
-        framesRef.current.push({
-          fps: 1 / delta,
-          frameTimeMs: delta * 1000,
-        });
+      const now = performance.now();
+      const startTime = startTimeRef.current ?? now;
+      if (startTimeRef.current === null) startTimeRef.current = startTime;
+      const previous = previousFrameTimeRef.current;
+      if (previous !== null && now > previous) {
+        framesRef.current.push({ frameTimeMs: now - previous });
       }
-      if (state.clock.elapsedTime >= durationSeconds) {
+      previousFrameTimeRef.current = now;
+
+      if (now - startTime >= durationSeconds * 1000) {
         completedRef.current = true;
-        onComplete(framesRef.current.slice());
+        onComplete(framesRef.current.slice(), {
+          renderWidth: state.gl.domElement.width,
+          renderHeight: state.gl.domElement.height,
+          devicePixelRatio: state.gl.getPixelRatio(),
+          durationSeconds: (now - startTime) / 1000,
+          drawCalls: state.gl.info.render.calls,
+          triangleCount: state.gl.info.render.triangles,
+          modelId,
+        });
       }
     });
     return null;
   };
 
-  const BenchmarkModel = () => {
-    if (model?.format === 'obj') {
-      const object = useLoader(OBJLoader, model.filePath);
-      return <primitive object={object} />;
-    }
-    if (model?.format === 'glb' || model?.format === 'gltf') {
-      const gltf = useGLTF(model.filePath);
-      return <primitive object={gltf.scene} />;
-    }
-    return null;
-  };
-
   return (
-    <Canvas
-      camera={{ position: [3, 2, 5], fov: 50 }}
-      gl={{ antialias: quality === 'High' || quality === 'Ultra' }}
-      shadows={quality === 'High' || quality === 'Ultra'}
-      dpr={1}
-      style={{ width: `${resolution.width}px`, height: `${resolution.height}px`, maxWidth: '100%', maxHeight: '100%' }}
-    >
-      <color attach="background" args={['#18181b']} />
-      <ambientLight intensity={0.6} />
-      <directionalLight position={[5, 8, 5]} intensity={1.2} castShadow />
-      <BenchmarkModel />
-      <gridHelper args={[20, 20, '#52525b', '#27272a']} />
-      <Capture />
-    </Canvas>
+    <BenchmarkViewportErrorBoundary onError={onRenderError}>
+      <Canvas
+        camera={{ position: [3, 2, 5], fov: 50 }}
+        gl={{ antialias: options.aa ?? (quality === 'High' || quality === 'Ultra') }}
+        shadows={options.shadows ?? (quality === 'High' || quality === 'Ultra')}
+        dpr={mode === 'Standard' ? 1 : quality === 'Low' ? 0.75 : quality === 'Ultra' ? 1.5 : 1}
+        style={{ width: `${resolution.width}px`, height: `${resolution.height}px`, maxWidth: '100%', maxHeight: '100%' }}
+      >
+        <color attach="background" args={['#18181b']} />
+        <ambientLight intensity={0.6} />
+        <directionalLight position={[5, 8, 5]} intensity={1.2} castShadow={options.shadows ?? true} />
+        {mode === 'Standard' ? <StandardBenchmarkScene /> : <BenchmarkModel model={model} textures={options.textures ?? true} />}
+        <gridHelper args={[20, 20, '#52525b', '#27272a']} />
+        <Capture />
+      </Canvas>
+    </BenchmarkViewportErrorBoundary>
   );
 }
+
+class BenchmarkViewportErrorBoundary extends Component<
+  { children: React.ReactNode; onError: (error: Error) => void },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: Error) {
+    this.props.onError(error);
+  }
+
+  render() {
+    return this.state.failed
+      ? <div role="alert" className="p-4 text-sm text-destructive">{t('testing.renderer_failed')}</div>
+      : this.props.children;
+  }
+}
+
+function StandardBenchmarkScene() {
+  const texture = useMemo(() => {
+    const pixels = new Uint8Array(4 * 4 * 4);
+    for (let y = 0; y < 4; y += 1) {
+      for (let x = 0; x < 4; x += 1) {
+        const offset = (y * 4 + x) * 4;
+        const color = (x + y) % 2 === 0 ? 220 : 70;
+        pixels[offset] = color;
+        pixels[offset + 1] = color;
+        pixels[offset + 2] = color;
+        pixels[offset + 3] = 255;
+      }
+    }
+    const generated = new DataTexture(pixels, 4, 4, RGBAFormat, UnsignedByteType);
+    generated.wrapS = RepeatWrapping;
+    generated.wrapT = RepeatWrapping;
+    generated.magFilter = NearestFilter;
+    generated.minFilter = NearestFilter;
+    generated.repeat.set(6, 6);
+    generated.needsUpdate = true;
+    return generated;
+  }, []);
+  useEffect(() => () => texture.dispose(), [texture]);
+
+  return (
+    <group>
+      <mesh position={[-1.2, 0, 0]} castShadow receiveShadow>
+        <icosahedronGeometry args={[0.8, 3]} />
+        <meshStandardMaterial color="#3b82f6" map={texture} roughness={0.35} metalness={0.2} />
+      </mesh>
+      <mesh position={[1.2, 0, 0]} rotation={[0.4, 0.6, 0.2]} castShadow receiveShadow>
+        <torusKnotGeometry args={[0.55, 0.18, 160, 24]} />
+        <meshStandardMaterial color="#f97316" map={texture} roughness={0.4} metalness={0.3} />
+      </mesh>
+      <mesh position={[0, -1.3, -0.8]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+        <planeGeometry args={[8, 8]} />
+        <meshStandardMaterial color="#27272a" map={texture} roughness={0.8} />
+      </mesh>
+    </group>
+  );
+}
+
+function BenchmarkModel({ model, textures }: { model: ModelInfo | null; textures: boolean }) {
+  if (!model) return null;
+  if (model.format === 'obj') return <ObjBenchmarkModel model={model} textures={textures} />;
+  if (model.format === 'glb' || model.format === 'gltf')
+    return <GltfBenchmarkModel model={model} textures={textures} />;
+  return null;
+}
+
+function ObjBenchmarkModel({ model, textures }: { model: ModelInfo; textures: boolean }) {
+  const source = useLoader(OBJLoader, model.filePath);
+  const object = useConfiguredObject(source, textures);
+  return <primitive object={object} />;
+}
+
+function GltfBenchmarkModel({ model, textures }: { model: ModelInfo; textures: boolean }) {
+  const gltf = useGLTF(model.filePath);
+  const object = useConfiguredObject(gltf.scene, textures);
+  return <primitive object={object} />;
+}
+
+function useConfiguredObject(source: Object3D, texturesEnabled: boolean) {
+  const object = useMemo(() => source.clone(true), [source, texturesEnabled]);
+  useLayoutEffect(() => {
+    object.traverse((child) => {
+      if (!(child instanceof Mesh)) return;
+      const materials = Array.isArray(child.material) ? child.material : [child.material];
+      const configured = materials.map((material) => {
+        const clone = material.clone();
+        if (!texturesEnabled) {
+          const textured = clone as Material & Partial<Record<TextureMapProperty, Texture | null>>;
+          for (const property of textureMapProperties) {
+            if (textured[property] instanceof Texture) textured[property] = null;
+          }
+        }
+        clone.needsUpdate = true;
+        return clone;
+      });
+      child.material = Array.isArray(child.material) ? configured : configured[0];
+    });
+  }, [object, texturesEnabled]);
+  return object;
+}
+
+const textureMapProperties = [
+  'map',
+  'alphaMap',
+  'aoMap',
+  'bumpMap',
+  'displacementMap',
+  'emissiveMap',
+  'envMap',
+  'lightMap',
+  'metalnessMap',
+  'normalMap',
+  'roughnessMap',
+] as const;
+type TextureMapProperty = (typeof textureMapProperties)[number];
 
 function BenchmarkSection({
   models,
@@ -572,17 +754,47 @@ function BenchmarkSection({
   options: Record<string, boolean>;
 }) {
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<any>(null);
+  const [result, setResult] = useState<BenchmarkResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [duration, setDuration] = useState(60);
   const [measuring, setMeasuring] = useState(false);
   const [benchmarkMode, setBenchmarkMode] = useState<'Standard' | 'Custom'>('Custom');
+  const [gpus, setGpus] = useState<GpuInfo[]>([]);
+  const [selectedGpuId, setSelectedGpuId] = useState('');
+  const activeRunRef = useRef(false);
+  const mountedRef = useRef(true);
 
-  const sceneId = selectedModel ? `scene-${selectedModel}` : 'scene-default';
+  useEffect(() => {
+    let active = true;
+    api.detectGpus()
+      .then((detected) => {
+        if (!active) return;
+        setGpus(detected);
+        setSelectedGpuId((current) => current || detected[0]?.id || '');
+      })
+      .catch((err: unknown) => {
+        if (active) setError(err instanceof Error ? err.message : t('error.companion_not_running'));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (activeRunRef.current) {
+        void api.completeBenchmark(true).catch((err: unknown) => {
+          console.error('Could not cancel benchmark after leaving the page.', err);
+        });
+      }
+    };
+  }, []);
 
   const handleRun = async () => {
-    if (!selectedModel) {
-      setError('Select a model first.');
+    if (benchmarkMode === 'Custom' && !selectedModel) {
+      setError(t('testing.model_required'));
       return;
     }
     setRunning(true);
@@ -590,49 +802,99 @@ function BenchmarkSection({
     setError(null);
     setResult(null);
     try {
-      const gpus = await api.detectGpus();
-      if (!gpus.length) throw new Error('No supported GPU detected.');
-      const detectedGpuId = gpus[0].id;
+      const detectedGpus = await api.detectGpus();
+      setGpus(detectedGpus);
+      const selectedGpu = detectedGpus.find((gpu) => gpu.id === selectedGpuId);
+      if (!selectedGpu) {
+        setSelectedGpuId('');
+        throw new Error(t('testing.gpu_disappeared'));
+      }
+      const modelId = benchmarkMode === 'Custom' ? selectedModel : null;
       const config: BenchmarkConfiguration = {
-        name: `Benchmark - ${models.find((m) => m.id === selectedModel)?.name}`,
+        name: benchmarkMode === 'Standard'
+          ? 'Standard renderer benchmark'
+          : `Renderer benchmark - ${models.find((m) => m.id === selectedModel)?.name}`,
         mode: benchmarkMode,
-        sceneId: benchmarkMode === 'Standard' ? 'builtin-standard' : sceneId,
+        sceneId: benchmarkMode === 'Standard' ? 'builtin-standard' : `model:${modelId}`,
+        modelId: modelId ?? undefined,
         qualityPreset: benchmarkMode === 'Standard' ? 'High' : quality,
         resolutionWidth: benchmarkMode === 'Standard' ? 1920 : resolution.width,
         resolutionHeight: benchmarkMode === 'Standard' ? 1080 : resolution.height,
         durationSeconds: benchmarkMode === 'Standard' ? 60 : duration,
-        renderingOptions: options,
-        gpuId: detectedGpuId,
+        renderingOptions: benchmarkMode === 'Standard'
+          ? { textures: true, shadows: true, aa: true }
+          : {
+              textures: options.textures ?? true,
+              shadows: options.shadows ?? false,
+              aa: options.aa ?? false,
+            },
+        gpuId: selectedGpu.id,
       };
+      activeRunRef.current = true;
       await api.startBenchmark(config);
+      if (!mountedRef.current) {
+        await api.completeBenchmark(true);
+        activeRunRef.current = false;
+        return;
+      }
       setMeasuring(true);
-    } catch (err: any) {
-      setError(err.message || t('testing.benchmark_failed'));
+    } catch (err: unknown) {
+      activeRunRef.current = false;
+      setError(err instanceof Error ? err.message : t('testing.benchmark_failed'));
       setRunning(false);
     }
   };
 
-  const handleMeasured = async (frames: Array<{ fps: number; frameTimeMs: number }>) => {
+  const handleMeasured = async (
+    frames: Array<{ frameTimeMs: number }>,
+    rendererMetadata: {
+      renderWidth: number;
+      renderHeight: number;
+      devicePixelRatio: number;
+      durationSeconds: number;
+      drawCalls: number;
+      triangleCount: number;
+      modelId: string | null;
+    }
+  ) => {
     try {
-      await api.submitBenchmarkFrames(frames);
+      await api.submitBenchmarkFrames(frames, rendererMetadata);
       const response = await api.completeBenchmark(false);
+      if (!response.success) {
+        activeRunRef.current = false;
+        setError(response.errorMessage || t('testing.benchmark_failed'));
+        return;
+      }
       setResult(response.result);
-    } catch (err: any) {
-      setError(err.message || t('testing.benchmark_failed'));
+      activeRunRef.current = false;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : t('testing.benchmark_failed');
+      try {
+        await api.completeBenchmark(true);
+        activeRunRef.current = false;
+        setError(message);
+        setMeasuring(false);
+        setRunning(false);
+      } catch (cancelError: unknown) {
+        const cancelMessage = cancelError instanceof Error ? cancelError.message : t('testing.benchmark_failed');
+        setError(`${message} The benchmark could not be cancelled: ${cancelMessage}`);
+      }
     } finally {
-      setMeasuring(false);
-      setRunning(false);
+      if (!activeRunRef.current) {
+        setMeasuring(false);
+        setRunning(false);
+      }
     }
   };
 
   const handleCancel = async () => {
     try {
       await api.completeBenchmark(true);
-    } catch {
-      // The benchmark may already have completed or been disconnected.
-    } finally {
+      activeRunRef.current = false;
       setMeasuring(false);
       setRunning(false);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : t('testing.benchmark_failed'));
     }
   };
 
@@ -646,35 +908,49 @@ function BenchmarkSection({
           </CardHeader>
           <CardContent className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
             <div>
-              <div className="text-xs text-muted-foreground mb-1">Benchmark mode</div>
+              <div className="text-xs text-muted-foreground mb-1">{t('testing.benchmark_mode')}</div>
               <select
                 value={benchmarkMode}
                 onChange={(e) => setBenchmarkMode(e.target.value as 'Standard' | 'Custom')}
                 className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                disabled={running}
               >
-                <option value="Standard">Standard — fixed conditions</option>
-                <option value="Custom">Custom</option>
+                <option value="Standard">{t('testing.standard_fixed')}</option>
+                <option value="Custom">{t('testing.custom')}</option>
               </select>
             </div>
             <div>
-              <div className="text-xs text-muted-foreground mb-1">Duration (seconds)</div>
+              <div className="text-xs text-muted-foreground mb-1">{t('testing.duration_seconds')}</div>
               <input
                 type="number"
                 value={duration}
                 onChange={(e) => setDuration(Math.max(10, Number(e.target.value || 10)))}
                 className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
-                disabled={benchmarkMode === 'Standard'}
+                disabled={running || benchmarkMode === 'Standard'}
               />
+            </div>
+            <div>
+              <div className="text-xs text-muted-foreground mb-1">GPU</div>
+              <select
+                value={selectedGpuId}
+                onChange={(event) => setSelectedGpuId(event.target.value)}
+                className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                disabled={running}
+              >
+                {gpus.map((gpu) => (
+                  <option key={gpu.id} value={gpu.id}>{gpu.model}</option>
+                ))}
+              </select>
             </div>
             <div className="flex gap-2">
               <Button
                 onClick={handleRun}
-                disabled={running || !selectedModel}
+                disabled={running || !selectedGpuId || (benchmarkMode === 'Custom' && !selectedModel)}
                 className="w-full"
               >
                 {running ? t('testing.benchmark_running') : t('testing.start_benchmark')}
               </Button>
-              <Button variant="outline" onClick={() => setTab('library')} disabled={!selectedModel}>
+              <Button variant="outline" onClick={() => setTab('library')} disabled={running || !selectedModel}>
                 Change model
               </Button>
               {measuring && (
@@ -683,24 +959,31 @@ function BenchmarkSection({
                 </Button>
               )}
             </div>
-            {!selectedModel && <p className="text-xs text-muted-foreground mt-2">Select a model in the Model Library.</p>}
+            {benchmarkMode === 'Custom' && !selectedModel && <p className="text-xs text-muted-foreground mt-2">Select a model in the Model Library.</p>}
           </CardContent>
         </Card>
         {measuring && (
           <Card>
             <CardHeader>
-              <CardTitle>Live benchmark</CardTitle>
+              <CardTitle>{t('testing.live_benchmark')}</CardTitle>
               <CardDescription>
-                Frames are measured by the renderer. No synthetic FPS values are used.
+                {t('testing.renderer_cadence_note')}
               </CardDescription>
             </CardHeader>
             <CardContent className="h-[420px] p-0 overflow-hidden">
               <BenchmarkCaptureViewport
-                model={models.find((m) => m.id === selectedModel) ?? null}
+                mode={benchmarkMode}
+                model={benchmarkMode === 'Custom' ? models.find((m) => m.id === selectedModel) ?? null : null}
+                modelId={benchmarkMode === 'Custom' ? selectedModel : null}
                 durationSeconds={benchmarkMode === 'Standard' ? 60 : duration}
-                quality={quality}
+                quality={benchmarkMode === 'Standard' ? 'High' : quality}
                 resolution={benchmarkMode === 'Standard' ? { width: 1920, height: 1080 } : resolution}
+                options={benchmarkMode === 'Standard' ? { textures: true, shadows: true, aa: true } : options}
                 onComplete={handleMeasured}
+                onRenderError={(renderError) => {
+                  setError(renderError.message || t('testing.renderer_failed'));
+                  void handleCancel();
+                }}
               />
             </CardContent>
           </Card>
@@ -735,6 +1018,18 @@ function BenchmarkSection({
                 <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">{t('benchmark.temperature')}</span>
                   <span className="font-mono">{result.avgTemperatureC ?? t('benchmark.unavailable')} °C</span>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">{t('benchmark.actual_render_size')}</span>
+                  <span className="font-mono">{result.resolutionWidth}×{result.resolutionHeight}</span>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">{t('benchmark.measured_duration')}</span>
+                  <span className="font-mono">{result.durationSeconds.toFixed(2)} s</span>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">{t('benchmark.frame_time_p95')}</span>
+                  <span className="font-mono">{result.configurationSnapshot.frame_time_p95_ms ?? t('benchmark.unavailable')} ms</span>
                 </div>
                 <Button variant="outline" onClick={() => setTab('library')} className="w-full mt-3">
                   View results

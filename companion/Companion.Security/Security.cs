@@ -56,37 +56,54 @@ public class OriginValidator
 /// </summary>
 public class LocalAccessTokenService
 {
-    private static readonly TimeSpan TokenLifetime = TimeSpan.FromMinutes(10);
-    private readonly Dictionary<string, DateTime> _tokens = new(StringComparer.Ordinal);
+    private static readonly TimeSpan IdleLifetime = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan MaximumLifetime = TimeSpan.FromHours(8);
+    private readonly Dictionary<string, Session> _tokens = new(StringComparer.Ordinal);
     private readonly object _lock = new();
 
-    public string IssueToken() 
+    public string IssueToken()
     {
         var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        lock (_lock) { _tokens[token] = DateTime.UtcNow.Add(TokenLifetime); }
+        var now = DateTime.UtcNow;
+        lock (_lock)
+        {
+            RemoveExpired(now);
+            _tokens[token] = new Session(now.Add(IdleLifetime), now.Add(MaximumLifetime));
+        }
         return token;
     }
 
-    public bool ValidateToken(string? token)
+    public bool ValidateToken(string? token) => TryValidateToken(token, out _);
+
+    public bool TryValidateToken(string? token, out DateTime expiresAt)
     {
+        expiresAt = default;
         if (string.IsNullOrWhiteSpace(token)) return false;
         lock (_lock)
         {
-            DateTime? matchedExpiry = null;
             var tokenBytes = Encoding.UTF8.GetBytes(token);
+            string? matchedToken = null;
+            Session? matchedSession = null;
             foreach (var candidate in _tokens)
             {
                 var candidateBytes = Encoding.UTF8.GetBytes(candidate.Key);
                 if (CryptographicOperations.FixedTimeEquals(tokenBytes, candidateBytes))
-                    matchedExpiry = candidate.Value;
+                {
+                    matchedToken = candidate.Key;
+                    matchedSession = candidate.Value;
+                }
             }
-            if (!matchedExpiry.HasValue) return false;
-            var expiry = matchedExpiry.Value;
-            if (DateTime.UtcNow > expiry)
+            if (matchedToken == null || matchedSession == null) return false;
+
+            var now = DateTime.UtcNow;
+            if (now >= matchedSession.ExpiresAt || now >= matchedSession.MaximumExpiresAt)
             {
-                _tokens.Remove(token);
+                _tokens.Remove(matchedToken);
                 return false;
             }
+
+            expiresAt = Min(now.Add(IdleLifetime), matchedSession.MaximumExpiresAt);
+            _tokens[matchedToken] = matchedSession with { ExpiresAt = expiresAt };
             return true;
         }
     }
@@ -100,9 +117,64 @@ public class LocalAccessTokenService
     public void CleanupExpired()
     {
         lock (_lock)
+            RemoveExpired(DateTime.UtcNow);
+    }
+
+    private void RemoveExpired(DateTime now)
+    {
+        var expired = _tokens
+            .Where(entry => entry.Value.ExpiresAt <= now || entry.Value.MaximumExpiresAt <= now)
+            .Select(entry => entry.Key)
+            .ToArray();
+        foreach (var key in expired) _tokens.Remove(key);
+    }
+
+    private static DateTime Min(DateTime left, DateTime right) => left <= right ? left : right;
+
+    private sealed record Session(DateTime ExpiresAt, DateTime MaximumExpiresAt);
+}
+
+/// <summary>
+/// Single-use, short-lived bootstrap proof passed only to the browser opened by
+/// the Companion. Origin validation is still required but is not authentication.
+/// </summary>
+public sealed class BootstrapSecretService
+{
+    private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(2);
+    private readonly object _lock = new();
+    private string? _secret;
+    private DateTime _expiresAt;
+
+    public string Create()
+    {
+        var secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+        lock (_lock)
         {
-            var expired = _tokens.Where(kv => kv.Value < DateTime.UtcNow).Select(kv => kv.Key).ToList();
-            foreach (var k in expired) _tokens.Remove(k);
+            _secret = secret;
+            _expiresAt = DateTime.UtcNow.Add(Lifetime);
+        }
+        return secret;
+    }
+
+    public bool Consume(string? secret)
+    {
+        if (string.IsNullOrWhiteSpace(secret)) return false;
+        var supplied = Encoding.UTF8.GetBytes(secret);
+        lock (_lock)
+        {
+            if (_secret == null || DateTime.UtcNow >= _expiresAt)
+            {
+                _secret = null;
+                return false;
+            }
+
+            var expected = Encoding.UTF8.GetBytes(_secret);
+            var valid = CryptographicOperations.FixedTimeEquals(supplied, expected);
+            if (valid) _secret = null;
+            return valid;
         }
     }
 }

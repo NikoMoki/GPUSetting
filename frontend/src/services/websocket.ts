@@ -5,11 +5,9 @@ type TelemetryListener = (telemetry: { gpu: { id: string; model: string; manufac
 let ws: WebSocket | null = null;
 let listeners = new Set<TelemetryListener>();
 let reconnectTimer: any;
-let token = '';
-
-export function connectWebSocket(tok: string, onConnect?: () => void, onDisconnect?: () => void) {
-  token = tok;
-  const url = 'ws://127.0.0.1:47123/api/ws?token=' + encodeURIComponent(token);
+export function connectWebSocket(onConnect?: () => void, onDisconnect?: () => void) {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${protocol}//${window.location.host}/api/ws`;
   ws = new WebSocket(url);
 
   ws.onopen = () => {
@@ -50,7 +48,7 @@ function scheduleReconnect(onConnect?: () => void, onDisconnect?: () => void) {
       return;
     }
     try {
-      connectWebSocket(token, onConnect, onDisconnect);
+      connectWebSocket(onConnect, onDisconnect);
     } catch {
       // retry next tick
     }

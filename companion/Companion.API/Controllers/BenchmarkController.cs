@@ -11,11 +11,16 @@ public class BenchmarkController : ControllerBase
 {
     private readonly BenchmarkEngine _engine;
     private readonly BenchmarkRepository _repository;
+    private readonly ModelRepository _models;
 
-    public BenchmarkController(BenchmarkEngine engine, BenchmarkRepository repository)
+    public BenchmarkController(
+        BenchmarkEngine engine,
+        BenchmarkRepository repository,
+        ModelRepository models)
     {
         _engine = engine;
         _repository = repository;
+        _models = models;
     }
 
     [HttpGet("status")]
@@ -33,26 +38,48 @@ public class BenchmarkController : ControllerBase
     {
         try
         {
+            if (config.Mode == BenchmarkMode.Custom &&
+                (string.IsNullOrWhiteSpace(config.ModelId) || _models.GetById(config.ModelId) == null))
+                return BadRequest(new { error = "The selected custom benchmark model was not found." });
             var result = _engine.Start(config);
             return Ok(result);
         }
-        catch (Exception ex)
+        catch (ArgumentException ex)
         {
             return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
         }
     }
 
     [HttpPost("frames")]
     public IActionResult AddFrames([FromBody] BenchmarkFrameRequest request)
     {
+        if (request.RendererMetadata == null)
+            return BadRequest(new { error = "Actual renderer metadata is required." });
+
         try
         {
+            _engine.SetRendererMetadata(
+                request.RendererMetadata.RenderWidth,
+                request.RendererMetadata.RenderHeight,
+                request.RendererMetadata.DevicePixelRatio,
+                request.RendererMetadata.DurationSeconds,
+                request.RendererMetadata.DrawCalls,
+                request.RendererMetadata.TriangleCount,
+                request.RendererMetadata.ModelId);
             _engine.AddFrameSamples(request.Frames ?? Array.Empty<BenchmarkFrameSample>());
             return Ok(new { accepted = true });
         }
-        catch (Exception ex)
+        catch (ArgumentException ex)
         {
             return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
         }
     }
 
@@ -64,7 +91,7 @@ public class BenchmarkController : ControllerBase
             var result = _engine.Complete(request.Cancelled);
             return Ok(result);
         }
-        catch (Exception ex)
+        catch (InvalidOperationException ex)
         {
             return BadRequest(new { error = ex.Message });
         }
@@ -104,11 +131,25 @@ public class BenchmarkController : ControllerBase
             results.Add(r);
         }
 
-        var comparison = results.Zip(results.Skip(1), (a, b) => BenchmarkComparison.Compare(a, b)).ToList();
-        return Ok(new { results, comparisons = comparison });
+        var pairs = results.Zip(results.Skip(1), (a, b) => (First: a, Second: b)).ToList();
+        var comparison = pairs.Select(pair => BenchmarkComparison.Compare(pair.First, pair.Second)).ToList();
+        var compatibility = pairs
+            .Select(pair => BenchmarkComparison.GetCompatibilityWarnings(pair.First, pair.Second))
+            .ToList();
+        return Ok(new { results, comparisons = comparison, compatibility });
     }
 }
 
 public record CompareRequest(string[]? Ids);
-public record BenchmarkFrameRequest(BenchmarkFrameSample[]? Frames);
+public record BenchmarkRendererMetadata(
+    int RenderWidth,
+    int RenderHeight,
+    double DevicePixelRatio,
+    double DurationSeconds,
+    int DrawCalls,
+    int TriangleCount,
+    string? ModelId);
+public record BenchmarkFrameRequest(
+    BenchmarkFrameSample[]? Frames,
+    BenchmarkRendererMetadata? RendererMetadata);
 public record BenchmarkCompleteRequest(bool Cancelled = false);

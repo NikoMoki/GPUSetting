@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS models (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     file_path TEXT NOT NULL,
+    storage_id TEXT NOT NULL DEFAULT '',
+    main_file_name TEXT NOT NULL DEFAULT '',
     format TEXT NOT NULL,
     file_size_bytes INTEGER NOT NULL,
     has_textures INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +130,26 @@ CREATE INDEX IF NOT EXISTS idx_benchmark_results_started ON benchmark_results(st
 CREATE INDEX IF NOT EXISTS idx_telemetry_benchmark ON benchmark_telemetry_samples(benchmark_id, timestamp);
 ";
         cmd.ExecuteNonQuery();
+        EnsureModelColumn(connection, "storage_id", "TEXT NOT NULL DEFAULT ''");
+        EnsureModelColumn(connection, "main_file_name", "TEXT NOT NULL DEFAULT ''");
+    }
+
+    private static void EnsureModelColumn(SqliteConnection connection, string columnName, string definition)
+    {
+        using (var check = connection.CreateCommand())
+        {
+            check.CommandText = "PRAGMA table_info(models)";
+            using var reader = check.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+        }
+
+        using var alter = connection.CreateCommand();
+        alter.CommandText = $"ALTER TABLE models ADD COLUMN {columnName} {definition}";
+        alter.ExecuteNonQuery();
     }
 
     public void Dispose()

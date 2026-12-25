@@ -1,4 +1,6 @@
 using Xunit;
+using Companion.API;
+using Companion.API.Controllers;
 using Companion.Benchmark;
 using Companion.Hardware;
 using Companion.Monitoring;
@@ -7,6 +9,13 @@ using Companion.Security;
 using Companion.Storage;
 using Companion.Storage.Models;
 using Companion.Storage.Repositories;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using System.Net.Http.Json;
 
 namespace Companion.Tests;
 
@@ -313,8 +322,9 @@ public class BenchmarkEngineTests
 
         Assert.Equal("builtin-standard", result.Result.SceneId);
         Assert.Equal("High", result.Result.QualityPreset);
-        Assert.Equal(1920, result.Result.ResolutionWidth);
-        Assert.Equal(1080, result.Result.ResolutionHeight);
+        Assert.Equal(0, result.Result.ResolutionWidth);
+        Assert.Equal(0, result.Result.ResolutionHeight);
+        Assert.Equal("1920x1080", result.Result.ConfigurationSnapshot["requested_resolution"]);
         Assert.Equal(60, result.Result.DurationSeconds);
         engine.Complete(cancelled: true);
     }
@@ -333,10 +343,11 @@ public class BenchmarkEngineTests
             Name = "Cancelled",
             Mode = BenchmarkMode.Custom,
             SceneId = "scene",
+            ModelId = "0123456789abcdef0123456789abcdef",
             DurationSeconds = 1,
             GpuId = "mock-nvidia-rtx-4080"
         });
-        engine.AddFrameSamples(new[] { new BenchmarkFrameSample { Fps = 60, FrameTimeMs = 16.67 } });
+        engine.AddFrameSamples(new[] { new BenchmarkFrameSample { FrameTimeMs = 16.67 } });
         var completed = engine.Complete(cancelled: true);
 
         Assert.False(completed.Success);
@@ -357,6 +368,7 @@ public class BenchmarkEngineTests
             Name = "Real frame test",
             Mode = BenchmarkMode.Custom,
             SceneId = "test-scene",
+            ModelId = "abcdef0123456789abcdef0123456789",
             QualityPreset = "Medium",
             ResolutionWidth = 1920,
             ResolutionHeight = 1080,
@@ -367,17 +379,23 @@ public class BenchmarkEngineTests
         engine.Start(config);
         engine.AddFrameSamples(new[]
         {
-            new BenchmarkFrameSample { Fps = 60, FrameTimeMs = 16.67 },
-            new BenchmarkFrameSample { Fps = 50, FrameTimeMs = 20 },
-            new BenchmarkFrameSample { Fps = 40, FrameTimeMs = 25 }
+            new BenchmarkFrameSample { FrameTimeMs = 16.6666666667 },
+            new BenchmarkFrameSample { FrameTimeMs = 20 },
+            new BenchmarkFrameSample { FrameTimeMs = 25 }
         });
+        engine.SetRendererMetadata(1920, 1080, 1, 1, 3, 1200, config.ModelId);
 
         var completed = engine.Complete();
         Assert.True(completed.Success);
-        Assert.Equal(50, completed.Result.AverageFps);
+        Assert.InRange(completed.Result.AverageFps!.Value, 49.99, 50.01);
         Assert.Equal(40, completed.Result.MinFps);
-        Assert.Equal(60, completed.Result.MaxFps);
+        Assert.InRange(completed.Result.MaxFps!.Value, 59.99, 60.01);
         Assert.InRange(completed.Result.AverageFrameTimeMs!.Value, 20.55, 20.57);
+        Assert.Equal(config.ModelId, completed.Result.ModelId);
+        Assert.Equal(24.5, double.Parse(completed.Result.ConfigurationSnapshot["frame_time_p95_ms"], System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(1, completed.Result.DurationSeconds);
+        Assert.Equal("1", completed.Result.ConfigurationSnapshot["measurement_duration_seconds"]);
+        Assert.Equal(config.ModelId, repository.GetById(completed.Result.Id)?.ModelId);
     }
 
     [Fact]
@@ -400,10 +418,74 @@ public class BenchmarkEngineTests
         Assert.False(completed.Success);
         Assert.Equal("No measured frame samples were received.", completed.ErrorMessage);
     }
+
+    [Fact]
+    public void Complete_FailsWithoutActualRendererMetadata()
+    {
+        using var manager = new GpuAdapterManager(true);
+        using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_metadata_{Guid.NewGuid():N}.db"));
+        using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
+        var repository = new BenchmarkRepository(db);
+        using var engine = new BenchmarkEngine(monitoring, repository, manager);
+
+        engine.Start(new BenchmarkConfiguration
+        {
+            Name = "Missing renderer metadata",
+            Mode = BenchmarkMode.Custom,
+            ModelId = "abcdef0123456789abcdef0123456789",
+            DurationSeconds = 1,
+            GpuId = "mock-nvidia-rtx-4080"
+        });
+        engine.AddFrameSamples(new[] { new BenchmarkFrameSample { FrameTimeMs = 16.67 } });
+
+        var completed = engine.Complete();
+
+        Assert.False(completed.Success);
+        Assert.Equal("Actual renderer metadata was not received.", completed.ErrorMessage);
+        Assert.Empty(repository.GetAll());
+    }
 }
 
 public class BenchmarkComparisonTests
 {
+    [Fact]
+    public void CompatibilityWarnings_IdentifyDifferentOrMissingRendererConditions()
+    {
+        var first = new BenchmarkResult
+        {
+            Id = "first",
+            GpuId = "gpu-a",
+            ConfigurationSnapshot = new Dictionary<string, string>
+            {
+                ["measurement_category"] = "Renderer",
+                ["scene"] = "builtin-standard",
+                ["resolution_actual"] = "1920x1080",
+                ["device_pixel_ratio"] = "1",
+                ["quality"] = "High",
+                ["rendering_options"] = "{\"aa\":true}"
+            }
+        };
+        var second = new BenchmarkResult
+        {
+            Id = "second",
+            GpuId = "gpu-b",
+            ConfigurationSnapshot = new Dictionary<string, string>
+            {
+                ["measurement_category"] = "Renderer",
+                ["scene"] = "builtin-standard",
+                ["device_pixel_ratio"] = "1",
+                ["quality"] = "High",
+                ["rendering_options"] = "{\"aa\":true}"
+            }
+        };
+
+        var warnings = BenchmarkComparison.GetCompatibilityWarnings(first, second);
+
+        Assert.Contains("Actual render resolutions differ or are missing.", warnings);
+        Assert.Contains("Runs used different GPUs; this is a cross-GPU comparison.", warnings);
+        Assert.DoesNotContain("Scenes differ.", warnings);
+    }
+
     [Fact]
     public void Compare_ShowsDeltas()
     {
@@ -437,6 +519,395 @@ public class BenchmarkComparisonTests
         {
             Assert.Null(d.AbsoluteDifference);
             Assert.Null(d.PercentDifference);
+        }
+    }
+}
+
+public class ModelStorageSecurityTests
+{
+    private static string NewTempDirectory() =>
+        Path.Combine(Path.GetTempPath(), $"gpust_model_{Guid.NewGuid():N}");
+
+    private static ModelStorageService CreateStorage(string root, string? legacyRoot = null) =>
+        new(root, legacyRoot ?? Path.Combine(root, "legacy"), NullLogger<ModelStorageService>.Instance);
+
+    [Theory]
+    [InlineData("../outside.txt")]
+    [InlineData("nested/../../outside.txt")]
+    [InlineData("%2e%2e%2foutside.txt")]
+    [InlineData("C:\\Windows\\win.ini")]
+    [InlineData("\\\\server\\share\\file")]
+    [InlineData("folder\\..\\outside.txt")]
+    public void ResolveResource_RejectsRootedOrTraversingPaths(string path)
+    {
+        var root = NewTempDirectory();
+        var storage = CreateStorage(root);
+        var storageId = ModelStorageService.NewStorageId();
+        Directory.CreateDirectory(Path.Combine(root, storageId));
+
+        Assert.Throws<InvalidDataException>(() => storage.ResolveResource(storageId, path));
+    }
+
+    [Fact]
+    public void ResolveResource_RejectsInvalidStorageIdentifiers()
+    {
+        var storage = CreateStorage(NewTempDirectory());
+
+        Assert.Throws<InvalidDataException>(() => storage.ResolveResource("../escape", "model.glb"));
+    }
+
+    [Fact]
+    public async Task SaveFilesAsync_PreservesNestedResourcesAndIsolatesModels()
+    {
+        var root = NewTempDirectory();
+        var storage = CreateStorage(root);
+        var firstId = ModelStorageService.NewStorageId();
+        var secondId = ModelStorageService.NewStorageId();
+        IFormFile NewFile() =>
+            new FormFile(new MemoryStream(new byte[] { 1, 2, 3 }), 0, 3, "files", "scene/model.glb");
+
+        await storage.SaveFilesAsync(
+            firstId,
+            new (IFormFile File, string RelativeName)[] { (NewFile(), "scene/model.glb") });
+        await storage.SaveFilesAsync(
+            secondId,
+            new (IFormFile File, string RelativeName)[] { (NewFile(), "scene/model.glb") });
+
+        Assert.Equal(
+            Path.Combine(root, firstId, "scene", "model.glb"),
+            storage.ResolveResource(firstId, "scene/model.glb"));
+        Assert.NotEqual(
+            storage.ResolveResource(firstId, "scene/model.glb"),
+            storage.ResolveResource(secondId, "scene/model.glb"));
+        Assert.Equal(
+            new byte[] { 1, 2, 3 },
+            await File.ReadAllBytesAsync(storage.ResolveResource(firstId, "scene/model.glb")));
+    }
+
+    [Fact]
+    public async Task SaveFilesAsync_RejectsStorageRootInsideDirectoryLink()
+    {
+        var root = NewTempDirectory();
+        var target = Path.Combine(root, "target");
+        var link = Path.Combine(root, "linked");
+        Directory.CreateDirectory(target);
+        try
+        {
+            Directory.CreateSymbolicLink(link, target);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            Console.WriteLine($"Skipping symbolic-link assertion because links are unavailable: {ex.Message}");
+            return;
+        }
+
+        var storage = CreateStorage(Path.Combine(link, "storage"));
+        var id = ModelStorageService.NewStorageId();
+        var file = new FormFile(new MemoryStream(new byte[] { 1 }), 0, 1, "files", "model.glb");
+
+        await Assert.ThrowsAsync<IOException>(() => storage.SaveFilesAsync(
+            id,
+            new (IFormFile File, string RelativeName)[] { (file, "model.glb") }));
+
+        Assert.False(Directory.Exists(Path.Combine(target, "storage")));
+    }
+
+    [Fact]
+    public void MigrateLegacyModels_CopiesOnlyContainedLegacyModelAndPersistsStorageId()
+    {
+        var root = NewTempDirectory();
+        var legacyRoot = Path.Combine(root, "legacy");
+        var legacyDirectory = Path.Combine(legacyRoot, "old-model");
+        Directory.CreateDirectory(legacyDirectory);
+        var legacyFile = Path.Combine(legacyDirectory, "scene.obj");
+        File.WriteAllText(legacyFile, "legacy model");
+
+        using var db = new DatabaseContext(Path.Combine(root, "models.db"));
+        var repository = new ModelRepository(db);
+        var id = Guid.NewGuid().ToString("N");
+        using (var connection = db.CreateConnection())
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = @"
+INSERT INTO models (id, name, file_path, storage_id, main_file_name, format,
+    file_size_bytes, has_textures, imported_at, preview_image_path)
+VALUES (@id, 'Legacy model', @path, '', '', 'obj', 12, 0, @imported, NULL)";
+            command.Parameters.AddWithValue("@id", id);
+            command.Parameters.AddWithValue("@path", legacyFile);
+            command.Parameters.AddWithValue("@imported", DateTime.UtcNow.ToString("o"));
+            command.ExecuteNonQuery();
+        }
+
+        var storage = CreateStorage(Path.Combine(root, "storage"), legacyRoot);
+        storage.MigrateLegacyModels(repository);
+
+        var migrated = repository.GetById(id)!;
+        Assert.Equal("scene.obj", migrated.MainFileName);
+        Assert.Matches("^[0-9a-f]{32}$", migrated.StorageId);
+        Assert.Equal("legacy model", File.ReadAllText(storage.ResolveMainFile(migrated)));
+        Assert.True(File.Exists(legacyFile));
+    }
+
+    [Fact]
+    public void Update_CannotReplaceServerOwnedStorageMetadata()
+    {
+        var root = NewTempDirectory();
+        using var db = new DatabaseContext(Path.Combine(root, "models.db"));
+        var repository = new ModelRepository(db);
+        var storageId = ModelStorageService.NewStorageId();
+        var model = new ModelInfo
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Name = "Before",
+            Format = "glb",
+            StorageId = storageId,
+            MainFileName = "main.glb",
+            FileSizeBytes = 10
+        };
+        repository.Add(model);
+
+        var controller = new ModelController(
+            repository,
+            CreateStorage(Path.Combine(root, "storage")),
+            NullLogger<ModelController>.Instance);
+        var response = controller.Update(model.Id, new ModelInfo
+        {
+            Id = model.Id,
+            Name = "After",
+            FilePath = "C:\\Windows\\win.ini",
+            StorageId = ModelStorageService.NewStorageId(),
+            MainFileName = "../outside.glb",
+            Format = "obj"
+        });
+
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(response);
+        var persisted = repository.GetById(model.Id)!;
+        Assert.Equal("After", persisted.Name);
+        Assert.Equal(storageId, persisted.StorageId);
+        Assert.Equal("main.glb", persisted.MainFileName);
+        Assert.Equal("glb", persisted.Format);
+        Assert.DoesNotContain("C:\\Windows", System.Text.Json.JsonSerializer.Serialize(persisted));
+    }
+
+    [Fact]
+    public void Delete_RemovesOnlyTheSelectedModelStorage()
+    {
+        var root = NewTempDirectory();
+        using var db = new DatabaseContext(Path.Combine(root, "models.db"));
+        var storageRoot = Path.Combine(root, "storage");
+        var storage = CreateStorage(storageRoot);
+        var repository = new ModelRepository(db);
+        var first = CreateStoredModel(repository);
+        var second = CreateStoredModel(repository);
+        Directory.CreateDirectory(Path.Combine(storageRoot, first.StorageId));
+        Directory.CreateDirectory(Path.Combine(storageRoot, second.StorageId));
+        File.WriteAllText(Path.Combine(storageRoot, first.StorageId, "first.glb"), "one");
+        var otherModelFile = Path.Combine(storageRoot, second.StorageId, "second.glb");
+        File.WriteAllText(otherModelFile, "two");
+
+        var controller = new ModelController(repository, storage, NullLogger<ModelController>.Instance);
+        var response = controller.Delete(first.Id);
+
+        Assert.IsType<Microsoft.AspNetCore.Mvc.NoContentResult>(response);
+        Assert.False(Directory.Exists(Path.Combine(storageRoot, first.StorageId)));
+        Assert.True(File.Exists(otherModelFile));
+    }
+
+    private static ModelInfo CreateStoredModel(ModelRepository repository)
+    {
+        var model = new ModelInfo
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Name = "Model",
+            Format = "glb",
+            StorageId = ModelStorageService.NewStorageId(),
+            MainFileName = "main.glb"
+        };
+        repository.Add(model);
+        return model;
+    }
+}
+
+public class ModelEndpointAuthorizationTests
+{
+    [Fact]
+    public async Task ModelFileAndDeleteRoutes_RequireAnAuthorizedSession()
+    {
+        using var app = new TestCompanion();
+        var modelId = Guid.NewGuid().ToString("N");
+
+        var download = await app.Client.GetAsync($"/api/model/{modelId}/file");
+        var delete = await app.Client.DeleteAsync($"/api/model/{modelId}");
+        using var forgedOriginRequest = new HttpRequestMessage(HttpMethod.Post, "/api/session/bootstrap")
+        {
+            Content = System.Net.Http.Json.JsonContent.Create(new { secret = "not-the-launch-secret" })
+        };
+        forgedOriginRequest.Headers.Add("Origin", "http://127.0.0.1:47123");
+        var forgedOrigin = await app.Client.SendAsync(forgedOriginRequest);
+
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, download.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, delete.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, forgedOrigin.StatusCode);
+    }
+
+    [Fact]
+    public async Task BootstrappedSession_CanAccessOnlyItsModelStorage()
+    {
+        using var app = new TestCompanion();
+        await app.AuthorizeAsync();
+        var repository = app.Factory.Services.GetRequiredService<ModelRepository>();
+        var storage = app.Factory.Services.GetRequiredService<ModelStorageService>();
+        var first = await app.AddModelAsync(repository, storage, "first.glb", new byte[] { 1, 2, 3 });
+        var second = await app.AddModelAsync(repository, storage, "second.glb", new byte[] { 4, 5, 6 });
+
+        var download = await app.Client.GetAsync($"/api/model/{first.Id}/file");
+        Assert.Equal(System.Net.HttpStatusCode.OK, download.StatusCode);
+        Assert.Equal(new byte[] { 1, 2, 3 }, await download.Content.ReadAsByteArrayAsync());
+        Assert.Contains("HttpOnly", app.BootstrapCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("SameSite=Strict", app.BootstrapCookie, StringComparison.OrdinalIgnoreCase);
+
+        var delete = await app.Client.DeleteAsync($"/api/model/{first.Id}");
+        Assert.Equal(System.Net.HttpStatusCode.NoContent, delete.StatusCode);
+        Assert.False(Directory.Exists(Path.Combine(app.StorageRoot, first.StorageId)));
+        Assert.True(File.Exists(Path.Combine(app.StorageRoot, second.StorageId, second.MainFileName)));
+    }
+
+    [Fact]
+    public async Task UploadFiles_PreservesGltfDependencyPaths()
+    {
+        using var app = new TestCompanion();
+        await app.AuthorizeAsync();
+        using var content = new MultipartFormDataContent();
+        AddFile(content, "scene/model.gltf", "{}");
+        AddFile(content, "scene/mesh.bin", "mesh data");
+        AddFile(content, "scene/textures/albedo.png", "texture data");
+
+        using var response = await app.Client.PostAsync("/api/model/upload-files", content);
+
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        var model = await response.Content.ReadFromJsonAsync<ModelInfo>();
+        Assert.NotNull(model);
+        Assert.Equal("scene/model.gltf", app.Factory.Services.GetRequiredService<ModelRepository>()
+            .GetById(model.Id)!.MainFileName);
+        Assert.True(model.HasTextures);
+        Assert.Equal($"/api/model/{model.Id}/scene/model.gltf", model.FilePath);
+
+        var mainFile = await app.Client.GetAsync(model.FilePath);
+        Assert.Equal(System.Net.HttpStatusCode.OK, mainFile.StatusCode);
+        Assert.Equal("{}", await mainFile.Content.ReadAsStringAsync());
+
+        var dependency = await app.Client.GetAsync($"/api/model/{model.Id}/scene/mesh.bin");
+        Assert.Equal(System.Net.HttpStatusCode.OK, dependency.StatusCode);
+        Assert.Equal("mesh data", await dependency.Content.ReadAsStringAsync());
+
+        static void AddFile(MultipartFormDataContent form, string name, string value)
+        {
+            var file = new ByteArrayContent(System.Text.Encoding.UTF8.GetBytes(value));
+            form.Add(file, "files", name);
+        }
+    }
+
+    [Fact]
+    public async Task BootstrapSecret_IsSingleUseAndNeverReturnedAsSessionToken()
+    {
+        using var app = new TestCompanion();
+        var bootstrap = app.Factory.Services.GetRequiredService<BootstrapSecretService>();
+        var secret = bootstrap.Create();
+        var response = await app.PostBootstrapAsync(secret);
+        var responseBody = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        Assert.DoesNotContain(secret, responseBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("token", responseBody, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("gpust_session=", app.BootstrapCookie, StringComparison.Ordinal);
+        Assert.Contains("HttpOnly", app.BootstrapCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("SameSite=Strict", app.BootstrapCookie, StringComparison.OrdinalIgnoreCase);
+
+        var replay = await app.PostBootstrapAsync(secret);
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, replay.StatusCode);
+    }
+
+    private sealed class TestCompanion : IDisposable
+    {
+        private readonly string _root = Path.Combine(Path.GetTempPath(), $"gpust_api_{Guid.NewGuid():N}");
+
+        public TestCompanion()
+        {
+            Directory.CreateDirectory(_root);
+            StorageRoot = Path.Combine(_root, "model-storage");
+            Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(webBuilder =>
+            {
+                webBuilder.ConfigureAppConfiguration((_, configuration) =>
+                    configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                    {
+                        ["Companion:DatabasePath"] = Path.Combine(_root, "companion.db"),
+                        ["Companion:ModelStorageRoot"] = StorageRoot,
+                        ["Companion:LegacyModelStorageRoot"] = Path.Combine(_root, "legacy-models"),
+                        ["Companion:OpenBrowser"] = "false",
+                        ["Companion:Port"] = "0",
+                        ["Companion:MockOnly"] = "true"
+                    }));
+            });
+            Client = Factory.CreateClient();
+        }
+
+        public WebApplicationFactory<Program> Factory { get; }
+        public HttpClient Client { get; }
+        public string StorageRoot { get; }
+        public string BootstrapCookie { get; private set; } = string.Empty;
+
+        public async Task AuthorizeAsync()
+        {
+            var secret = Factory.Services.GetRequiredService<BootstrapSecretService>().Create();
+            var response = await PostBootstrapAsync(secret);
+            Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        }
+
+        public async Task<HttpResponseMessage> PostBootstrapAsync(string secret)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/session/bootstrap")
+            {
+                Content = System.Net.Http.Json.JsonContent.Create(new { secret })
+            };
+            request.Headers.Add("Origin", "http://127.0.0.1:47123");
+            var response = await Client.SendAsync(request);
+            if (response.Headers.TryGetValues("Set-Cookie", out var values))
+                BootstrapCookie = string.Join("; ", values);
+            return response;
+        }
+
+        public async Task<ModelInfo> AddModelAsync(
+            ModelRepository repository,
+            ModelStorageService storage,
+            string fileName,
+            byte[] contents)
+        {
+            var storageId = ModelStorageService.NewStorageId();
+            var upload = new FormFile(new MemoryStream(contents), 0, contents.Length, "files", fileName);
+            await storage.SaveFilesAsync(
+                storageId,
+                new (IFormFile File, string RelativeName)[] { (upload, fileName) });
+            var model = new ModelInfo
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Name = fileName,
+                Format = "glb",
+                StorageId = storageId,
+                MainFileName = fileName,
+                FileSizeBytes = contents.Length
+            };
+            repository.Add(model);
+            return model;
+        }
+
+        public void Dispose()
+        {
+            Client.Dispose();
+            Factory.Dispose();
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(_root))
+                Directory.Delete(_root, recursive: true);
         }
     }
 }

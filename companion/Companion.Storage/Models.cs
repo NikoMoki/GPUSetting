@@ -172,6 +172,7 @@ public class BenchmarkResult
     public string Mode { get; set; } = "Standard"; // Standard or Custom
     public string GpuId { get; set; } = string.Empty;
     public GpuInfo? GpuInfo { get; set; }
+    public string? ModelId { get; set; }
     public string SceneId { get; set; } = string.Empty;
     public string QualityPreset { get; set; } = string.Empty;
     public int ResolutionWidth { get; set; }
@@ -209,12 +210,22 @@ public class ModelInfo
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Name { get; set; } = string.Empty;
+    // Public API route only. Physical paths and storage identifiers are never serialized.
     public string FilePath { get; set; } = string.Empty;
     public string Format { get; set; } = string.Empty; // glb, gltf, obj
     public long FileSizeBytes { get; set; }
     public bool HasTextures { get; set; }
     public DateTime ImportedAt { get; set; } = DateTime.UtcNow;
     public string? PreviewImagePath { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string StorageId { get; set; } = string.Empty;
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string MainFileName { get; set; } = string.Empty;
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string LegacyFilePath { get; set; } = string.Empty;
 }
 
 /// <summary>

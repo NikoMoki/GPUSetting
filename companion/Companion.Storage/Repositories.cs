@@ -378,6 +378,8 @@ VALUES (@benchmark_id, @timestamp, @fps, @frame_time_ms, @gpu_usage_percent,
         var gpuInfoJson = reader.IsDBNull(reader.GetOrdinal("gpu_info"))
             ? "{}"
             : reader.GetString(reader.GetOrdinal("gpu_info"));
+        var configurationSnapshot =
+            JsonSerializer.Deserialize<Dictionary<string, string>>(configJson, JsonOpts) ?? new();
 
         return new BenchmarkResult
         {
@@ -385,6 +387,9 @@ VALUES (@benchmark_id, @timestamp, @fps, @frame_time_ms, @gpu_usage_percent,
             Name = reader.GetString(reader.GetOrdinal("name")),
             Mode = reader.GetString(reader.GetOrdinal("mode")),
             GpuId = reader.GetString(reader.GetOrdinal("gpu_id")),
+            ModelId = configurationSnapshot.TryGetValue("model_id", out var modelId) && modelId.Length > 0
+                ? modelId
+                : null,
             SceneId = reader.GetString(reader.GetOrdinal("scene_id")),
             QualityPreset = reader.GetString(reader.GetOrdinal("quality_preset")),
             ResolutionWidth = reader.GetInt32(reader.GetOrdinal("resolution_width")),
@@ -405,7 +410,7 @@ VALUES (@benchmark_id, @timestamp, @fps, @frame_time_ms, @gpu_usage_percent,
             CompletedAt = reader.IsDBNull(reader.GetOrdinal("completed_at")) ? null : DateTime.Parse(reader.GetString(reader.GetOrdinal("completed_at")), null, System.Globalization.DateTimeStyles.RoundtripKind),
             Completed = reader.GetBoolean(reader.GetOrdinal("completed")),
             ErrorMessage = reader.IsDBNull(reader.GetOrdinal("error_message")) ? null : reader.GetString(reader.GetOrdinal("error_message")),
-            ConfigurationSnapshot = JsonSerializer.Deserialize<Dictionary<string, string>>(configJson, JsonOpts) ?? new(),
+            ConfigurationSnapshot = configurationSnapshot,
             GpuInfo = string.IsNullOrWhiteSpace(gpuInfoJson) || gpuInfoJson == "{}"
                 ? null
                 : JsonSerializer.Deserialize<GpuInfo>(gpuInfoJson, JsonOpts)
@@ -454,7 +459,7 @@ public class ModelRepository
         using var connection = _db.CreateConnection();
         connection.Open();
         using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT id, name, file_path, format, file_size_bytes, has_textures, imported_at, preview_image_path FROM models ORDER BY name";
+        cmd.CommandText = "SELECT id, name, file_path, storage_id, main_file_name, format, file_size_bytes, has_textures, imported_at, preview_image_path FROM models ORDER BY name";
         using var reader = cmd.ExecuteReader();
         var list = new List<ModelInfo>();
         while (reader.Read())
@@ -463,7 +468,9 @@ public class ModelRepository
             {
                 Id = reader.GetString(reader.GetOrdinal("id")),
                 Name = reader.GetString(reader.GetOrdinal("name")),
-                FilePath = reader.GetString(reader.GetOrdinal("file_path")),
+                LegacyFilePath = reader.GetString(reader.GetOrdinal("file_path")),
+                StorageId = reader.GetString(reader.GetOrdinal("storage_id")),
+                MainFileName = reader.GetString(reader.GetOrdinal("main_file_name")),
                 Format = reader.GetString(reader.GetOrdinal("format")),
                 FileSizeBytes = reader.GetInt64(reader.GetOrdinal("file_size_bytes")),
                 HasTextures = reader.GetBoolean(reader.GetOrdinal("has_textures")),
@@ -479,7 +486,7 @@ public class ModelRepository
         using var connection = _db.CreateConnection();
         connection.Open();
         using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT id, name, file_path, format, file_size_bytes, has_textures, imported_at, preview_image_path FROM models WHERE id = @id";
+        cmd.CommandText = "SELECT id, name, file_path, storage_id, main_file_name, format, file_size_bytes, has_textures, imported_at, preview_image_path FROM models WHERE id = @id";
         cmd.Parameters.AddWithValue("@id", id);
         using var reader = cmd.ExecuteReader();
         return reader.Read() ? ReadModel(reader) : null;
@@ -491,11 +498,13 @@ public class ModelRepository
         connection.Open();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = @"
-INSERT INTO models (id, name, file_path, format, file_size_bytes, has_textures, imported_at, preview_image_path)
-VALUES (@id, @name, @file_path, @format, @file_size_bytes, @has_textures, @imported_at, @preview_image_path)";
+INSERT INTO models (id, name, file_path, storage_id, main_file_name, format, file_size_bytes, has_textures, imported_at, preview_image_path)
+VALUES (@id, @name, @file_path, @storage_id, @main_file_name, @format, @file_size_bytes, @has_textures, @imported_at, @preview_image_path)";
         cmd.Parameters.AddWithValue("@id", model.Id);
         cmd.Parameters.AddWithValue("@name", model.Name);
-        cmd.Parameters.AddWithValue("@file_path", model.FilePath);
+        cmd.Parameters.AddWithValue("@file_path", model.MainFileName);
+        cmd.Parameters.AddWithValue("@storage_id", model.StorageId);
+        cmd.Parameters.AddWithValue("@main_file_name", model.MainFileName);
         cmd.Parameters.AddWithValue("@format", model.Format);
         cmd.Parameters.AddWithValue("@file_size_bytes", model.FileSizeBytes);
         cmd.Parameters.AddWithValue("@has_textures", model.HasTextures ? 1 : 0);
@@ -510,17 +519,21 @@ VALUES (@id, @name, @file_path, @format, @file_size_bytes, @has_textures, @impor
         connection.Open();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = @"
-UPDATE models SET name = @name, file_path = @file_path, format = @format,
+UPDATE models SET name = @name, file_path = @file_path, storage_id = @storage_id,
+    main_file_name = @main_file_name, format = @format,
     file_size_bytes = @file_size_bytes, has_textures = @has_textures,
     preview_image_path = @preview_image_path WHERE id = @id";
         cmd.Parameters.AddWithValue("@id", model.Id);
         cmd.Parameters.AddWithValue("@name", model.Name);
-        cmd.Parameters.AddWithValue("@file_path", model.FilePath);
+        cmd.Parameters.AddWithValue("@file_path", model.MainFileName);
+        cmd.Parameters.AddWithValue("@storage_id", model.StorageId);
+        cmd.Parameters.AddWithValue("@main_file_name", model.MainFileName);
         cmd.Parameters.AddWithValue("@format", model.Format);
         cmd.Parameters.AddWithValue("@file_size_bytes", model.FileSizeBytes);
         cmd.Parameters.AddWithValue("@has_textures", model.HasTextures ? 1 : 0);
         cmd.Parameters.AddWithValue("@preview_image_path", (object?)model.PreviewImagePath ?? DBNull.Value);
-        cmd.ExecuteNonQuery();
+        if (cmd.ExecuteNonQuery() == 0)
+            throw new KeyNotFoundException($"Model '{model.Id}' was not found.");
     }
 
     public void Delete(string id)
@@ -537,7 +550,9 @@ UPDATE models SET name = @name, file_path = @file_path, format = @format,
     {
         Id = reader.GetString(reader.GetOrdinal("id")),
         Name = reader.GetString(reader.GetOrdinal("name")),
-        FilePath = reader.GetString(reader.GetOrdinal("file_path")),
+        LegacyFilePath = reader.GetString(reader.GetOrdinal("file_path")),
+        StorageId = reader.GetString(reader.GetOrdinal("storage_id")),
+        MainFileName = reader.GetString(reader.GetOrdinal("main_file_name")),
         Format = reader.GetString(reader.GetOrdinal("format")),
         FileSizeBytes = reader.GetInt64(reader.GetOrdinal("file_size_bytes")),
         HasTextures = reader.GetBoolean(reader.GetOrdinal("has_textures")),

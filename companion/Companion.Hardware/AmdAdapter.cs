@@ -23,103 +23,79 @@ public class AmdAdapter : IGpuAdapter
 
     public GpuInfo Detect()
     {
+        return DetectAll().FirstOrDefault()
+               ?? throw new InvalidOperationException("No AMD GPU detected via WMI.");
+    }
+
+    public IReadOnlyList<GpuInfo> DetectAll()
+    {
         var gpus = WmiHelper.Query("Win32_VideoController",
             "Name LIKE '%AMD%' OR Name LIKE '%Radeon%' OR Name LIKE '%ATI%'",
             "Name", "DriverVersion", "AdapterRAM", "VideoProcessor", "PNPDeviceID");
-
-        var row = gpus.FirstOrDefault()
-                  ?? throw new InvalidOperationException("No AMD GPU detected via WMI.");
-
-        var name = WmiHelper.GetString(row, "Name") ?? "AMD GPU";
-        var driver = WmiHelper.GetString(row, "DriverVersion") ?? string.Empty;
-        var ram = WmiHelper.GetUInt32(row, "AdapterRAM");
-        var pnp = WmiHelper.GetString(row, "PNPDeviceID");
-
-        return new GpuInfo
+        var results = new List<GpuInfo>();
+        foreach (var row in gpus)
         {
-            Id = $"amd-{name.GetHashCode():X8}",
-            Manufacturer = GpuManufacturer.AMD,
-            Model = name,
-            DriverVersion = driver,
-            PnpDeviceId = pnp,
-            VideoMemoryMb = ram.HasValue ? ram.Value / 1024u / 1024u : null,
-            BusType = "PCIe",
-            Capabilities = new Dictionary<string, bool>
+            var name = WmiHelper.GetString(row, "Name") ?? "AMD GPU";
+            var driver = WmiHelper.GetString(row, "DriverVersion") ?? string.Empty;
+            var ram = WmiHelper.GetUInt32(row, "AdapterRAM");
+            var pnp = WmiHelper.GetString(row, "PNPDeviceID");
+            results.Add(new GpuInfo
             {
-                ["core_clock"] = true,
-                ["memory_clock"] = true,
-                ["power_limit"] = true,
-                ["temperature_limit"] = true,
-                ["fan_speed"] = true,
-                ["voltage"] = false,
-                ["monitoring"] = true
-            }
-        };
+                Id = StableGpuId.Create("amd", pnp, name),
+                Manufacturer = GpuManufacturer.AMD,
+                Model = name,
+                DriverVersion = driver,
+                PnpDeviceId = pnp,
+                VideoMemoryMb = ram.HasValue ? ram.Value / 1024u / 1024u : null,
+                BusType = "PCIe",
+                Capabilities = new Dictionary<string, bool>
+                {
+                    ["core_clock"] = false,
+                    ["memory_clock"] = false,
+                    ["power_limit"] = false,
+                    ["temperature_limit"] = false,
+                    ["fan_speed"] = false,
+                    ["voltage"] = false,
+                    ["monitoring"] = false
+                }
+            });
+        }
+        return results;
     }
 
     public GpuCapabilityReport GetCapabilities(GpuInfo gpu)
     {
         var report = new GpuCapabilityReport { GpuId = gpu.Id };
-
-        report.Controls.Add(new ControlCapability
+        foreach (var control in new[]
         {
-            Id = "core_clock",
-            DisplayName = "Core Clock Offset",
-            Unit = "MHz",
-            State = CapabilityState.Supported,
-            Min = -300, Max = 300, Step = 10, Default = 0, Current = 0, IsReadOnly = false
-        });
-        report.Controls.Add(new ControlCapability
+            ("core_clock", "Core Clock Offset", "MHz"),
+            ("memory_clock", "Memory Clock Offset", "MHz"),
+            ("power_limit", "Power Limit", "%"),
+            ("temperature_limit", "Temperature Limit", "°C"),
+            ("fan_speed", "Fan Speed", "%"),
+            ("voltage", "Voltage", "mV")
+        })
         {
-            Id = "memory_clock",
-            DisplayName = "Memory Clock Offset",
-            Unit = "MHz",
-            State = CapabilityState.Supported,
-            Min = -500, Max = 500, Step = 10, Default = 0, Current = 0, IsReadOnly = false
-        });
-        report.Controls.Add(new ControlCapability
-        {
-            Id = "power_limit",
-            DisplayName = "Power Limit",
-            Unit = "%",
-            State = CapabilityState.Supported,
-            Min = 50, Max = 120, Step = 1, Default = 100, Current = 100, IsReadOnly = false
-        });
-        report.Controls.Add(new ControlCapability
-        {
-            Id = "temperature_limit",
-            DisplayName = "Temperature Limit",
-            Unit = "°C",
-            State = CapabilityState.Supported,
-            Min = 60, Max = 110, Step = 1, Default = 85, Current = 85, IsReadOnly = false
-        });
-        report.Controls.Add(new ControlCapability
-        {
-            Id = "fan_speed",
-            DisplayName = "Fan Speed",
-            Unit = "%",
-            State = CapabilityState.Supported,
-            Min = 0, Max = 100, Step = 1, Default = 0, Current = 0, IsReadOnly = false
-        });
-        report.Controls.Add(new ControlCapability
-        {
-            Id = "voltage",
-            DisplayName = "Voltage",
-            Unit = "mV",
-            State = CapabilityState.Unsupported,
-            ReasonUnavailable = "Voltage control is not exposed on consumer AMD Radeon GPUs through supported interfaces.",
-            IsReadOnly = true
-        });
+            report.Controls.Add(new ControlCapability
+            {
+                Id = control.Item1,
+                DisplayName = control.Item2,
+                Unit = control.Item3,
+                State = CapabilityState.Unsupported,
+                ReasonUnavailable = "No approved AMD control interface is available.",
+                IsReadOnly = true
+            });
+        }
 
         report.Monitors.AddRange(new[]
         {
-            new MonitorCapability { Id = "temperature", DisplayName = "GPU Temperature", Unit = "°C", State = CapabilityState.Supported },
-            new MonitorCapability { Id = "gpu_usage", DisplayName = "GPU Usage", Unit = "%", State = CapabilityState.Supported },
-            new MonitorCapability { Id = "vram_usage", DisplayName = "VRAM Usage", Unit = "MB", State = CapabilityState.Supported },
-            new MonitorCapability { Id = "core_clock", DisplayName = "Core Clock", Unit = "MHz", State = CapabilityState.Supported },
-            new MonitorCapability { Id = "memory_clock", DisplayName = "Memory Clock", Unit = "MHz", State = CapabilityState.Supported },
-            new MonitorCapability { Id = "power", DisplayName = "Power Consumption", Unit = "W", State = CapabilityState.Supported },
-            new MonitorCapability { Id = "fan_speed", DisplayName = "Fan Speed", Unit = "%", State = CapabilityState.Supported },
+            new MonitorCapability { Id = "temperature", DisplayName = "GPU Temperature", Unit = "°C", State = CapabilityState.Unavailable, ReasonUnavailable = "AMD vendor monitoring interface unavailable." },
+            new MonitorCapability { Id = "gpu_usage", DisplayName = "GPU Usage", Unit = "%", State = CapabilityState.Unavailable, ReasonUnavailable = "AMD vendor monitoring interface unavailable." },
+            new MonitorCapability { Id = "vram_usage", DisplayName = "VRAM Usage", Unit = "MB", State = CapabilityState.Unavailable, ReasonUnavailable = "AMD vendor monitoring interface unavailable." },
+            new MonitorCapability { Id = "core_clock", DisplayName = "Core Clock", Unit = "MHz", State = CapabilityState.Unavailable, ReasonUnavailable = "AMD vendor monitoring interface unavailable." },
+            new MonitorCapability { Id = "memory_clock", DisplayName = "Memory Clock", Unit = "MHz", State = CapabilityState.Unavailable, ReasonUnavailable = "AMD vendor monitoring interface unavailable." },
+            new MonitorCapability { Id = "power", DisplayName = "Power Consumption", Unit = "W", State = CapabilityState.Unavailable, ReasonUnavailable = "AMD vendor monitoring interface unavailable." },
+            new MonitorCapability { Id = "fan_speed", DisplayName = "Fan Speed", Unit = "%", State = CapabilityState.Unavailable, ReasonUnavailable = "AMD vendor monitoring interface unavailable." },
             new MonitorCapability { Id = "voltage", DisplayName = "Voltage", Unit = "V", State = CapabilityState.Unsupported }
         });
 
@@ -140,34 +116,31 @@ public class AmdAdapter : IGpuAdapter
 
     public HardwareApplyResult ApplySettings(GpuInfo gpu, GpuSettings settings)
     {
-        var result = new HardwareApplyResult { Success = true };
-
-        if (settings.CoreClockOffsetMhz.HasValue && (settings.CoreClockOffsetMhz < -300 || settings.CoreClockOffsetMhz > 300))
-            result.Errors["core_clock"] = "Value out of range (-300 to 300 MHz).";
-        if (settings.MemoryClockOffsetMhz.HasValue && (settings.MemoryClockOffsetMhz < -500 || settings.MemoryClockOffsetMhz > 500))
-            result.Errors["memory_clock"] = "Value out of range (-500 to 500 MHz).";
-        if (settings.PowerLimitPercent.HasValue && (settings.PowerLimitPercent < 50 || settings.PowerLimitPercent > 120))
-            result.Errors["power_limit"] = "Value out of range (50 to 120 percent).";
-        if (settings.TemperatureLimitC.HasValue && (settings.TemperatureLimitC < 60 || settings.TemperatureLimitC > 110))
-            result.Errors["temperature_limit"] = "Value out of range (60 to 110 °C).";
-        if (settings.FanSpeedPercent.HasValue && (settings.FanSpeedPercent < 0 || settings.FanSpeedPercent > 100))
-            result.Errors["fan_speed"] = "Value out of range (0 to 100 percent).";
-        if (settings.VoltageMv.HasValue)
+        var result = new HardwareApplyResult { Success = false };
+        foreach (var id in new[] { "core_clock", "memory_clock", "power_limit", "temperature_limit", "fan_speed", "voltage" })
         {
-            result.UnsupportedSettings["voltage"] = "Voltage control is not supported on this GPU.";
-            result.Success = false;
+            if (GetRequestedValue(settings, id).HasValue)
+                result.UnsupportedSettings[id] = "AMD hardware control is unavailable.";
         }
-
-        if (result.Errors.Count > 0)
-        {
-            result.Message = "One or more settings are invalid and were not applied.";
-            return result;
-        }
-
-        result.Message = "Settings accepted by adapter. Low-level hardware application requires the AMD management interface.";
+        result.Message = "No AMD settings were applied because no real control interface is available.";
         return result;
     }
+    
+    private static double? GetRequestedValue(GpuSettings settings, string id) => id switch
+    {
+        "core_clock" => settings.CoreClockOffsetMhz,
+        "memory_clock" => settings.MemoryClockOffsetMhz,
+        "power_limit" => settings.PowerLimitPercent,
+        "temperature_limit" => settings.TemperatureLimitC,
+        "fan_speed" => settings.FanSpeedPercent,
+        "voltage" => settings.VoltageMv,
+        _ => null
+    };
 
-    public void ResetToDefaults(GpuInfo gpu) { }
+    public HardwareApplyResult ResetToDefaults(GpuInfo gpu) => new()
+    {
+        Success = false,
+        Message = "AMD reset is unavailable because no real control interface is available."
+    };
     public void Dispose() { }
 }

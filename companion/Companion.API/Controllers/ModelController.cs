@@ -68,6 +68,80 @@ public class ModelController : ControllerBase
         return Ok(model);
     }
 
+    [HttpPost("upload-files")]
+    [RequestSizeLimit(500 * 1024 * 1024)]
+    [Consumes("multipart/form-data")]
+    public async Task<IActionResult> UploadFiles([FromForm] IFormFileCollection files)
+    {
+        if (files == null || files.Count == 0)
+            return BadRequest(new { error = "No model files were provided." });
+
+        var main = files.FirstOrDefault(f =>
+        {
+            var ext = Path.GetExtension(f.FileName).TrimStart('.').ToLowerInvariant();
+            return ext is "glb" or "gltf" or "obj";
+        });
+        if (main == null)
+            return BadRequest(new { error = "The upload must include a GLB, GLTF, or OBJ file." });
+
+        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "glb", "gltf", "obj", "bin", "mtl",
+            "png", "jpg", "jpeg", "bmp", "webp", "tga", "ktx2"
+        };
+        var modelId = Guid.NewGuid().ToString("N");
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var modelDirectory = Path.Combine(localAppData, "GPUSetting", "models", modelId);
+        Directory.CreateDirectory(modelDirectory);
+        string? mainStoredPath = null;
+        long totalSize = 0;
+
+        foreach (var file in files)
+        {
+            if (file.Length == 0)
+                return BadRequest(new { error = $"File '{file.FileName}' is empty." });
+            totalSize += file.Length;
+            if (totalSize > 500 * 1024 * 1024)
+                return BadRequest(new { error = "The model upload exceeds the 500 MB limit." });
+
+            var relativeName = Path.GetFileName(file.FileName);
+            var extension = Path.GetExtension(relativeName).TrimStart('.').ToLowerInvariant();
+            if (!allowed.Contains(extension))
+                return BadRequest(new { error = $"Unsupported model resource '{extension}'." });
+
+            var safeName = Regex.Replace(Path.GetFileNameWithoutExtension(relativeName), @"[^a-zA-Z0-9_-]", "_");
+            var storedName = $"{safeName}.{extension}";
+            var storedPath = Path.Combine(modelDirectory, storedName);
+            await using (var stream = System.IO.File.Create(storedPath))
+                await file.CopyToAsync(stream);
+
+            if (ReferenceEquals(file, main))
+                mainStoredPath = storedPath;
+        }
+
+        if (mainStoredPath == null)
+            return BadRequest(new { error = "The main model file was not stored." });
+
+        var format = Path.GetExtension(main.FileName).TrimStart('.').ToLowerInvariant();
+        var model = new ModelInfo
+        {
+            Id = modelId,
+            Name = main.FileName,
+            FilePath = mainStoredPath,
+            Format = format,
+            FileSizeBytes = main.Length,
+            HasTextures = files.Any(f =>
+            {
+                var ext = Path.GetExtension(f.FileName).TrimStart('.').ToLowerInvariant();
+                return ext is "png" or "jpg" or "jpeg" or "bmp" or "webp" or "tga" or "ktx2";
+            }),
+            ImportedAt = DateTime.UtcNow
+        };
+        _repository.Add(model);
+        model.FilePath = $"/api/model/{model.Id}/file";
+        return Ok(model);
+    }
+
     [HttpGet("{id}/file")]
     public IActionResult DownloadFile(string id)
     {
@@ -87,6 +161,48 @@ public class ModelController : ControllerBase
         return PhysicalFile(model.FilePath, contentType);
     }
 
+    [HttpGet("{id}/resource/{*relativePath}")]
+    public IActionResult DownloadResource(string id, string relativePath)
+    {
+        var model = _repository.GetById(id);
+        if (model == null) return NotFound();
+        if (string.IsNullOrWhiteSpace(relativePath) || relativePath.Contains(".."))
+            return BadRequest(new { error = "Invalid model resource path." });
+
+        var directory = Path.GetDirectoryName(model.FilePath);
+        if (string.IsNullOrWhiteSpace(directory)) return NotFound();
+        var fullPath = Path.GetFullPath(Path.Combine(directory, relativePath.Replace('/', Path.DirectorySeparatorChar)));
+        var root = Path.GetFullPath(directory) + Path.DirectorySeparatorChar;
+        if (!fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !System.IO.File.Exists(fullPath))
+            return NotFound(new { error = "Model resource not found." });
+
+        var extension = Path.GetExtension(fullPath).ToLowerInvariant();
+        var contentType = extension switch
+        {
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".bmp" => "image/bmp",
+            ".webp" => "image/webp",
+            ".tga" => "image/x-tga",
+            ".ktx2" => "image/ktx2",
+            ".bin" => "application/octet-stream",
+            ".mtl" => "text/plain",
+            ".gltf" => "model/gltf+json",
+            ".glb" => "model/gltf-binary",
+            ".obj" => "text/plain",
+            _ => "application/octet-stream"
+        };
+        return PhysicalFile(fullPath, contentType);
+    }
+
+    [HttpGet("{id}/{*relativePath}")]
+    public IActionResult DownloadRelativeResource(string id, string relativePath)
+    {
+        if (relativePath.Equals("file", StringComparison.OrdinalIgnoreCase))
+            return DownloadFile(id);
+        return DownloadResource(id, relativePath);
+    }
+
     [HttpPost]
     public IActionResult Add([FromBody] ModelInfo model)
     {
@@ -97,6 +213,8 @@ public class ModelController : ControllerBase
         var allowed = new[] { "glb", "gltf", "obj" };
         if (!allowed.Contains(model.Format.ToLowerInvariant()))
             return BadRequest(new { error = $"Unsupported format '{model.Format}'. Supported: glb, gltf, obj." });
+        if (Path.IsPathRooted(model.FilePath))
+            return BadRequest(new { error = "Client-provided absolute file paths are not allowed." });
         _repository.Add(model);
         return Ok(model);
     }
@@ -112,6 +230,16 @@ public class ModelController : ControllerBase
     [HttpDelete("{id}")]
     public IActionResult Delete(string id)
     {
+        var model = _repository.GetById(id);
+        if (model != null)
+        {
+            var directory = Path.GetDirectoryName(model.FilePath);
+            if (!string.IsNullOrWhiteSpace(directory) &&
+                directory.Contains("GPUSetting", StringComparison.OrdinalIgnoreCase))
+            {
+                try { Directory.Delete(directory, true); } catch { }
+            }
+        }
         _repository.Delete(id);
         return NoContent();
     }

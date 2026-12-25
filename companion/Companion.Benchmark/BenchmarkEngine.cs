@@ -74,6 +74,23 @@ public class BenchmarkEngine : IDisposable
     /// </summary>
     public BenchmarkRunResult Start(BenchmarkConfiguration config)
     {
+        if (config.DurationSeconds < 1 || config.DurationSeconds > 3600)
+            throw new ArgumentException("Benchmark duration must be between 1 and 3600 seconds.");
+        if (config.ResolutionWidth < 640 || config.ResolutionHeight < 480)
+            throw new ArgumentException("Benchmark resolution is too small.");
+        if (config.ResolutionWidth > 7680 || config.ResolutionHeight > 4320)
+            throw new ArgumentException("Benchmark resolution is too large.");
+        if (!string.IsNullOrWhiteSpace(config.Mode.ToString()) && config.Mode == BenchmarkMode.Standard)
+        {
+            config.SceneId = "builtin-standard";
+            config.QualityPreset = "High";
+            config.ResolutionWidth = 1920;
+            config.ResolutionHeight = 1080;
+            config.DurationSeconds = 60;
+        }
+        if (string.IsNullOrWhiteSpace(config.SceneId))
+            throw new ArgumentException("A benchmark scene is required.");
+
         lock (_lock)
         {
             if (_current != null)
@@ -101,7 +118,9 @@ public class BenchmarkEngine : IDisposable
                     ["mode"] = config.Mode.ToString(),
                     ["gpu_model"] = gpu.Model,
                     ["gpu_driver"] = gpu.DriverVersion,
-                    ["gpu_manufacturer"] = gpu.Manufacturer.ToString()
+                    ["gpu_manufacturer"] = gpu.Manufacturer.ToString(),
+                    ["resolution_actual"] = $"{config.ResolutionWidth}x{config.ResolutionHeight}",
+                    ["rendering_options"] = System.Text.Json.JsonSerializer.Serialize(config.RenderingOptions)
                 }
             };
 
@@ -124,9 +143,11 @@ public class BenchmarkEngine : IDisposable
 
             foreach (var frame in frameSamples)
             {
-                if (frame.Fps.HasValue && frame.Fps.Value > 0)
+                if (frame.Fps.HasValue && frame.Fps.Value > 0 &&
+                    frame.Fps.Value <= 10000 && double.IsFinite(frame.Fps.Value))
                     _fpsSamples.Add(frame.Fps.Value);
-                if (frame.FrameTimeMs.HasValue && frame.FrameTimeMs.Value > 0)
+                if (frame.FrameTimeMs.HasValue && frame.FrameTimeMs.Value > 0 &&
+                    frame.FrameTimeMs.Value <= 60000 && double.IsFinite(frame.FrameTimeMs.Value))
                     _frameTimeSamples.Add(frame.FrameTimeMs.Value);
             }
         }
@@ -177,10 +198,13 @@ public class BenchmarkEngine : IDisposable
                 result.Completed = false;
                 result.ErrorMessage = "No measured frame samples were received.";
             }
-
-            _repository.Add(result);
-            foreach (var sample in _samples)
-                _repository.AddTelemetrySample(sample);
+            
+            if (result.Completed)
+            {
+                _repository.Add(result);
+                foreach (var sample in _samples)
+                    _repository.AddTelemetrySample(sample);
+            }
 
             runResult = new BenchmarkRunResult
             {

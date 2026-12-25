@@ -43,6 +43,8 @@ public class MockGpuAdapter : IGpuAdapter
         }
     };
 
+    public IReadOnlyList<GpuInfo> DetectAll() => new[] { Detect() };
+
     public GpuCapabilityReport GetCapabilities(GpuInfo gpu)
     {
         var report = new GpuCapabilityReport { GpuId = gpu.Id };
@@ -121,7 +123,7 @@ public class MockGpuAdapter : IGpuAdapter
 
     public HardwareApplyResult ApplySettings(GpuInfo gpu, GpuSettings settings)
     {
-        var result = new HardwareApplyResult { Success = true };
+        var result = new HardwareApplyResult { Success = false };
         if (settings.VoltageMv.HasValue)
         {
             result.UnsupportedSettings["voltage"] = "Voltage control is not supported (mock).";
@@ -132,10 +134,14 @@ public class MockGpuAdapter : IGpuAdapter
             result.Message = "One or more settings are invalid and were not applied.";
             return result;
         }
-        result.Message = "MOCK: Settings accepted (simulated, not applied to real hardware).";
+        result.Message = "MOCK: No settings were applied to real hardware.";
         return result;
     }
 
-    public void ResetToDefaults(GpuInfo gpu) { }
+    public HardwareApplyResult ResetToDefaults(GpuInfo gpu) => new()
+    {
+        Success = false,
+        Message = "Mock reset is unavailable in production."
+    };
     public void Dispose() { }
 }

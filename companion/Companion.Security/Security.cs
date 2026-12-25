@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace Companion.Security;
 
 /// <summary>
@@ -59,7 +62,7 @@ public class LocalAccessTokenService
 
     public string IssueToken() 
     {
-        var token = Guid.NewGuid().ToString("N");
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         lock (_lock) { _tokens[token] = DateTime.UtcNow.Add(TokenLifetime); }
         return token;
     }
@@ -69,7 +72,16 @@ public class LocalAccessTokenService
         if (string.IsNullOrWhiteSpace(token)) return false;
         lock (_lock)
         {
-            if (!_tokens.TryGetValue(token, out var expiry)) return false;
+            DateTime? matchedExpiry = null;
+            var tokenBytes = Encoding.UTF8.GetBytes(token);
+            foreach (var candidate in _tokens)
+            {
+                var candidateBytes = Encoding.UTF8.GetBytes(candidate.Key);
+                if (CryptographicOperations.FixedTimeEquals(tokenBytes, candidateBytes))
+                    matchedExpiry = candidate.Value;
+            }
+            if (!matchedExpiry.HasValue) return false;
+            var expiry = matchedExpiry.Value;
             if (DateTime.UtcNow > expiry)
             {
                 _tokens.Remove(token);

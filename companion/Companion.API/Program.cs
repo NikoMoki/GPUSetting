@@ -7,6 +7,7 @@ using Companion.Profiles;
 using Companion.Security;
 using Companion.Storage;
 using Companion.Storage.Repositories;
+using Microsoft.Extensions.FileProviders;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -32,7 +33,11 @@ builder.Services.AddSingleton<DatabaseContext>(sp =>
     return new DatabaseContext(dbPath);
 });
 
-builder.Services.AddSingleton<GpuAdapterManager>();
+builder.Services.AddSingleton(sp =>
+{
+    var mockOnly = sp.GetRequiredService<IConfiguration>().GetValue<bool>("Companion:MockOnly");
+    return new GpuAdapterManager(mockOnly);
+});
 builder.Services.AddSingleton<GpuMonitoringService>();
 builder.Services.AddSingleton(sp => new GpuProfileService(
     sp.GetRequiredService<GpuProfileRepository>(),
@@ -72,6 +77,31 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+var frontendDirectories = new[]
+{
+    Path.Combine(app.Environment.ContentRootPath, "frontend"),
+    Path.Combine(app.Environment.ContentRootPath, "wwwroot"),
+    Path.Combine(app.Environment.ContentRootPath, "..", "..", "..", "frontend", "dist"),
+    Path.Combine(Environment.CurrentDirectory, "frontend", "dist")
+};
+var frontendDirectory = frontendDirectories
+    .Select(Path.GetFullPath)
+    .FirstOrDefault(Directory.Exists);
+
+app.UseWebSockets();
+
+if (frontendDirectory != null)
+{
+    app.UseDefaultFiles(new DefaultFilesOptions
+    {
+        FileProvider = new PhysicalFileProvider(frontendDirectory)
+    });
+    app.UseStaticFiles(new StaticFileOptions
+    {
+        FileProvider = new PhysicalFileProvider(frontendDirectory)
+    });
+}
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
@@ -98,6 +128,11 @@ app.Use(async (context, next) =>
 
     // Telemetry WebSocket and public info endpoints do not require a token.
     var path = context.Request.Path.Value ?? string.Empty;
+    if (!path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) && path != "/api")
+    {
+        await next();
+        return;
+    }
     bool isPublic = path == "/api/health"
         || path == "/api/token"
         || path == "/api/ws"
@@ -128,8 +163,11 @@ app.MapControllers();
 app.MapGet("/api/health", () => Results.Ok(new { status = "ok", local = true }));
 
 // Issue a short-lived access token to the local frontend.
-app.MapPost("/api/token", (LocalAccessTokenService tokens) =>
+app.MapPost("/api/token", (HttpContext context, LocalAccessTokenService tokens, OriginValidator origins) =>
 {
+    var origin = context.Request.Headers["Origin"].FirstOrDefault();
+    if (!origins.IsOriginAllowed(origin))
+        return Results.Json(new { error = "Forbidden: origin not allowed." }, statusCode: 403);
     var token = tokens.IssueToken();
     return Results.Ok(new { token, expires_in_minutes = 10 });
 });
@@ -206,5 +244,13 @@ app.MapGet("/api/ws", async (HttpContext context,
     }
     cts.Cancel();
 });
+
+if (frontendDirectory != null)
+{
+    app.MapFallbackToFile("index.html", new StaticFileOptions
+    {
+        FileProvider = new PhysicalFileProvider(frontendDirectory)
+    });
+}
 
 app.Run();

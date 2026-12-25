@@ -74,10 +74,11 @@ public interface IGpuAdapter
     string? AvailabilityReason { get; }
 
     GpuInfo Detect();
+    IReadOnlyList<GpuInfo> DetectAll();
     GpuCapabilityReport GetCapabilities(GpuInfo gpu);
     HardwareTelemetry ReadTelemetry(GpuInfo gpu);
     HardwareApplyResult ApplySettings(GpuInfo gpu, GpuSettings settings);
-    void ResetToDefaults(GpuInfo gpu);
+    HardwareApplyResult ResetToDefaults(GpuInfo gpu);
     void Dispose();
 }
 
@@ -89,14 +90,13 @@ public class GpuAdapterManager : IDisposable
     private readonly List<IGpuAdapter> _adapters = new();
     private bool _disposed;
 
-    public GpuAdapterManager()
+    public GpuAdapterManager(bool includeMock = false)
     {
-        // Register available adapters. Order matters: real hardware adapters first,
-        // then the clearly-labelled mock adapter as a development/testing fallback.
         _adapters.Add(new NvidiaAdapter());
         _adapters.Add(new AmdAdapter());
         _adapters.Add(new IntelAdapter());
-        _adapters.Add(new MockGpuAdapter()); // DEVELOPMENT/TESTING ONLY - clearly labelled
+        if (includeMock)
+            _adapters.Add(new MockGpuAdapter());
     }
 
     public IEnumerable<IGpuAdapter> Adapters => _adapters;
@@ -112,11 +112,14 @@ public class GpuAdapterManager : IDisposable
             if (!adapter.IsAvailable) continue;
             try
             {
-                var info = adapter.Detect();
-                if (info != null && !string.IsNullOrEmpty(info.Model))
+                foreach (var info in adapter.DetectAll())
                 {
-                    info.Manufacturer = adapter.Manufacturer;
-                    results.Add(info);
+                    if (!string.IsNullOrEmpty(info.Model))
+                    {
+                        info.Manufacturer = adapter.Manufacturer;
+                        if (!results.Any(g => g.Id == info.Id))
+                            results.Add(info);
+                    }
                 }
             }
             catch (Exception ex)

@@ -24,38 +24,44 @@ public class IntelAdapter : IGpuAdapter
 
     public GpuInfo Detect()
     {
+        return DetectAll().FirstOrDefault()
+               ?? throw new InvalidOperationException("No Intel GPU detected via WMI.");
+    }
+
+    public IReadOnlyList<GpuInfo> DetectAll()
+    {
         var gpus = WmiHelper.Query("Win32_VideoController",
             "Name LIKE '%Intel%' OR Name LIKE '%UHD%' OR Name LIKE '%Iris%' OR Name LIKE '%Arc%'",
             "Name", "DriverVersion", "AdapterRAM", "VideoProcessor", "PNPDeviceID");
-
-        var row = gpus.FirstOrDefault()
-                  ?? throw new InvalidOperationException("No Intel GPU detected via WMI.");
-
-        var name = WmiHelper.GetString(row, "Name") ?? "Intel GPU";
-        var driver = WmiHelper.GetString(row, "DriverVersion") ?? string.Empty;
-        var ram = WmiHelper.GetUInt32(row, "AdapterRAM");
-        var pnp = WmiHelper.GetString(row, "PNPDeviceID");
-
-        return new GpuInfo
+        var results = new List<GpuInfo>();
+        foreach (var row in gpus)
         {
-            Id = $"intel-{name.GetHashCode():X8}",
-            Manufacturer = GpuManufacturer.Intel,
-            Model = name,
-            DriverVersion = driver,
-            PnpDeviceId = pnp,
-            VideoMemoryMb = ram.HasValue ? ram.Value / 1024u / 1024u : null,
-            BusType = "PCIe / Integrated",
-            Capabilities = new Dictionary<string, bool>
+            var name = WmiHelper.GetString(row, "Name") ?? "Intel GPU";
+            var driver = WmiHelper.GetString(row, "DriverVersion") ?? string.Empty;
+            var ram = WmiHelper.GetUInt32(row, "AdapterRAM");
+            var pnp = WmiHelper.GetString(row, "PNPDeviceID");
+            results.Add(new GpuInfo
             {
-                ["core_clock"] = false,
-                ["memory_clock"] = false,
-                ["power_limit"] = false,
-                ["temperature_limit"] = false,
-                ["fan_speed"] = false,
-                ["voltage"] = false,
-                ["monitoring"] = true
-            }
-        };
+                Id = StableGpuId.Create("intel", pnp, name),
+                Manufacturer = GpuManufacturer.Intel,
+                Model = name,
+                DriverVersion = driver,
+                PnpDeviceId = pnp,
+                VideoMemoryMb = ram.HasValue ? ram.Value / 1024u / 1024u : null,
+                BusType = name.Contains("Arc", StringComparison.OrdinalIgnoreCase) ? "PCIe / Discrete" : "PCIe / Integrated",
+                Capabilities = new Dictionary<string, bool>
+                {
+                    ["core_clock"] = false,
+                    ["memory_clock"] = false,
+                    ["power_limit"] = false,
+                    ["temperature_limit"] = false,
+                    ["fan_speed"] = false,
+                    ["voltage"] = false,
+                    ["monitoring"] = false
+                }
+            });
+        }
+        return results;
     }
 
     public GpuCapabilityReport GetCapabilities(GpuInfo gpu)
@@ -156,6 +162,10 @@ public class IntelAdapter : IGpuAdapter
         return result;
     }
 
-    public void ResetToDefaults(GpuInfo gpu) { }
+    public HardwareApplyResult ResetToDefaults(GpuInfo gpu) => new()
+    {
+        Success = false,
+        Message = "Intel GPU settings are unsupported."
+    };
     public void Dispose() { }
 }

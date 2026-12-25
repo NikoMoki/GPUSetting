@@ -29,7 +29,7 @@ export function TestingPage() {
   const [quality, setQuality] = useState<QualityPreset>('Medium');
   const [resolution, setResolution] = useState({ width: 1920, height: 1080 });
   const [graphicsOptions, setGraphicsOptions] = useState<Record<string, boolean>>(
-    Object.fromEntries(GRAPHICS_OPTIONS.map((o) => [o.id, true]))
+    Object.fromEntries(GRAPHICS_OPTIONS.map((o) => [o.id, ['textures', 'shadows', 'aa'].includes(o.id)]))
   );
 
   useEffect(() => {
@@ -37,16 +37,16 @@ export function TestingPage() {
   }, []);
 
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const ext = file.name.split('.').pop()?.toLowerCase();
-    if (!['glb', 'gltf', 'obj'].includes(ext ?? '')) {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 0) return;
+    const main = files.find((file) => ['glb', 'gltf', 'obj'].includes(file.name.split('.').pop()?.toLowerCase() ?? ''));
+    if (!main) {
       setError(t('error.invalid_model'));
       return;
     }
     setError(null);
     try {
-      const added = await api.uploadModel(file);
+      const added = await api.uploadModelFiles(files);
       setModels((m) => [...m, added]);
       setSelectedModel(added.id);
     } catch (err: any) {
@@ -156,7 +156,8 @@ function ModelLibrarySection({
             <div className="flex gap-4 mb-4">
               <input
                 type="file"
-                accept=".glb,.gltf,.obj"
+                accept=".glb,.gltf,.obj,.bin,.mtl,.png,.jpg,.jpeg,.bmp,.webp,.tga,.ktx2"
+                multiple
                 onChange={onImport}
                 className="sr-only"
                 id="model-import"
@@ -273,7 +274,10 @@ function GraphicsSettingsSection({
   const applyPreset = (p: QualityPreset) => {
     setQuality(p);
     const enabled = p === 'Ultra' || p === 'High';
-    setOptions(Object.fromEntries(GRAPHICS_OPTIONS.map((o) => [o.id, enabled])));
+    setOptions(Object.fromEntries(GRAPHICS_OPTIONS.map((o) => [
+      o.id,
+      (o.id === 'textures') || (o.id === 'shadows' && enabled) || (o.id === 'aa' && enabled)
+    ])));
   };
 
   return (
@@ -340,6 +344,7 @@ function GraphicsSettingsSection({
                   <label key={opt.id} className="flex items-center gap-2 p-3 rounded-lg bg-background/50 border border-transparent hover:border-border cursor-pointer">
                     <input
                       type="checkbox"
+                      disabled={!['textures', 'shadows', 'aa'].includes(opt.id)}
                       checked={options[opt.id] ?? true}
                       onChange={(e) => setOptions({ ...options, [opt.id]: e.target.checked })}
                       className="rounded text-primary"
@@ -469,7 +474,8 @@ function PreviewViewport({
         camera={{ position: [3, 2, 5], fov: 50 }}
         gl={{ antialias: quality === 'High' || quality === 'Ultra' }}
         shadows={quality === 'High' || quality === 'Ultra'}
-        dpr={quality === 'Low' ? 1 : 1.5}
+        dpr={1}
+        style={{ width: `${resolution.width}px`, height: `${resolution.height}px`, maxWidth: '100%', maxHeight: '100%' }}
       >
         <color attach="background" args={['#18181b']} />
         <ambientLight intensity={0.6} />
@@ -491,11 +497,13 @@ function BenchmarkCaptureViewport({
   model,
   durationSeconds,
   quality,
+  resolution,
   onComplete,
 }: {
   model: ModelInfo | null;
   durationSeconds: number;
   quality: QualityPreset;
+  resolution: { width: number; height: number };
   onComplete: (frames: Array<{ fps: number; frameTimeMs: number }>) => void;
 }) {
   const framesRef = useRef<Array<{ fps: number; frameTimeMs: number }>>([]);
@@ -535,7 +543,8 @@ function BenchmarkCaptureViewport({
       camera={{ position: [3, 2, 5], fov: 50 }}
       gl={{ antialias: quality === 'High' || quality === 'Ultra' }}
       shadows={quality === 'High' || quality === 'Ultra'}
-      dpr={quality === 'Low' ? 1 : 1.5}
+      dpr={1}
+      style={{ width: `${resolution.width}px`, height: `${resolution.height}px`, maxWidth: '100%', maxHeight: '100%' }}
     >
       <color attach="background" args={['#18181b']} />
       <ambientLight intensity={0.6} />
@@ -567,6 +576,7 @@ function BenchmarkSection({
   const [error, setError] = useState<string | null>(null);
   const [duration, setDuration] = useState(60);
   const [measuring, setMeasuring] = useState(false);
+  const [benchmarkMode, setBenchmarkMode] = useState<'Standard' | 'Custom'>('Custom');
 
   const sceneId = selectedModel ? `scene-${selectedModel}` : 'scene-default';
 
@@ -585,12 +595,12 @@ function BenchmarkSection({
       const detectedGpuId = gpus[0].id;
       const config: BenchmarkConfiguration = {
         name: `Benchmark - ${models.find((m) => m.id === selectedModel)?.name}`,
-        mode: 'Custom',
-        sceneId,
-        qualityPreset: quality,
-        resolutionWidth: resolution.width,
-        resolutionHeight: resolution.height,
-        durationSeconds: duration,
+        mode: benchmarkMode,
+        sceneId: benchmarkMode === 'Standard' ? 'builtin-standard' : sceneId,
+        qualityPreset: benchmarkMode === 'Standard' ? 'High' : quality,
+        resolutionWidth: benchmarkMode === 'Standard' ? 1920 : resolution.width,
+        resolutionHeight: benchmarkMode === 'Standard' ? 1080 : resolution.height,
+        durationSeconds: benchmarkMode === 'Standard' ? 60 : duration,
         renderingOptions: options,
         gpuId: detectedGpuId,
       };
@@ -615,6 +625,17 @@ function BenchmarkSection({
     }
   };
 
+  const handleCancel = async () => {
+    try {
+      await api.completeBenchmark(true);
+    } catch {
+      // The benchmark may already have completed or been disconnected.
+    } finally {
+      setMeasuring(false);
+      setRunning(false);
+    }
+  };
+
   return (
     <div className="grid gap-6">
       <div className="lg:col-span-2">
@@ -625,12 +646,24 @@ function BenchmarkSection({
           </CardHeader>
           <CardContent className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
             <div>
+              <div className="text-xs text-muted-foreground mb-1">Benchmark mode</div>
+              <select
+                value={benchmarkMode}
+                onChange={(e) => setBenchmarkMode(e.target.value as 'Standard' | 'Custom')}
+                className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+              >
+                <option value="Standard">Standard — fixed conditions</option>
+                <option value="Custom">Custom</option>
+              </select>
+            </div>
+            <div>
               <div className="text-xs text-muted-foreground mb-1">Duration (seconds)</div>
               <input
                 type="number"
                 value={duration}
                 onChange={(e) => setDuration(Math.max(10, Number(e.target.value || 10)))}
                 className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                disabled={benchmarkMode === 'Standard'}
               />
             </div>
             <div className="flex gap-2">
@@ -644,6 +677,11 @@ function BenchmarkSection({
               <Button variant="outline" onClick={() => setTab('library')} disabled={!selectedModel}>
                 Change model
               </Button>
+              {measuring && (
+                <Button variant="destructive" onClick={handleCancel}>
+                  Cancel
+                </Button>
+              )}
             </div>
             {!selectedModel && <p className="text-xs text-muted-foreground mt-2">Select a model in the Model Library.</p>}
           </CardContent>
@@ -659,8 +697,9 @@ function BenchmarkSection({
             <CardContent className="h-[420px] p-0 overflow-hidden">
               <BenchmarkCaptureViewport
                 model={models.find((m) => m.id === selectedModel) ?? null}
-                durationSeconds={duration}
+                durationSeconds={benchmarkMode === 'Standard' ? 60 : duration}
                 quality={quality}
+                resolution={benchmarkMode === 'Standard' ? { width: 1920, height: 1080 } : resolution}
                 onComplete={handleMeasured}
               />
             </CardContent>

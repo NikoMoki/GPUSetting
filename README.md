@@ -58,10 +58,18 @@ See docs/BUILD.md for full build and installer instructions.
 
 ## Acceptance
 
-The application is complete when the frontend communicates with the Companion,
-GPU monitoring displays real readings, unsupported controls are identified,
-settings can be applied and verified, profiles save/load, GLB/GLTF/OBJ models
-import, Preview renders without launching a benchmark, Benchmark runs
-independently with real measurements, results save and compare, language
-switching works, reset works, error states are handled, and the Windows
-installer builds successfully.
+The production frontend is served by the local Companion. Preview is independent
+of benchmark records. No mock hardware telemetry is used in production.
+
+## Hardware support status
+
+- **NVIDIA:** WMI identifies and reports installed GPUs with stable PNP-based
+  IDs. Vendor telemetry and control operations require a separately installed
+  and supported vendor interface. Until that interface is integrated,
+  capabilities are reported as unavailable or unsupported.
+- **AMD:** WMI detects AMD GPUs. Vendor telemetry and control operations are
+  unavailable until an approved ADL or equivalent interface is integrated.
+- **Intel:** WMI detects Intel graphics and distinguishes Arc/discrete-style
+  names from integrated-style names. Configuration controls are unsupported;
+  telemetry is unavailable unless a documented real metric source is available.
+- **Mock adapter:** Development/testing only and disabled by default.

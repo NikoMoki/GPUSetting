@@ -179,9 +179,19 @@ public class RepositoryTests
 public class HardwareAdapterTests
 {
     [Fact]
+    public void StableGpuId_IsPersistentAndNotHashCode()
+    {
+        var first = StableGpuId.Create("nvidia", "PCI\\\\VEN_10DE&DEV_TEST", "Test GPU");
+        var second = StableGpuId.Create("nvidia", "PCI\\\\VEN_10DE&DEV_TEST", "Renamed GPU");
+        Assert.Equal(first, second);
+        Assert.StartsWith("nvidia-", first);
+        Assert.DoesNotContain("hash", first, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void AdapterManager_DetectsRealAdaptersOnly()
     {
-        using var manager = new GpuAdapterManager();
+        using var manager = new GpuAdapterManager(true);
         var adapters = manager.Adapters.ToList();
         // Should include NVIDIA, AMD, Intel, and the clearly-labelled mock.
         Assert.Contains(adapters, a => a.Manufacturer == GpuManufacturer.NVIDIA);
@@ -193,7 +203,7 @@ public class HardwareAdapterTests
     [Fact]
     public void MockAdapter_IsClearlyLabelled()
     {
-        using var manager = new GpuAdapterManager();
+        using var manager = new GpuAdapterManager(true);
         var mock = manager.Adapters.FirstOrDefault(a => a.ManufacturerName.Contains("MOCK"));
         Assert.NotNull(mock);
         Assert.True(mock.IsAvailable);
@@ -213,6 +223,20 @@ public class HardwareAdapterTests
     }
 
     [Fact]
+    public void AmdAdapter_DoesNotReportUnimplementedControlsAsSupported()
+    {
+        var adapter = new AmdAdapter();
+        var report = adapter.GetCapabilities(new GpuInfo
+        {
+            Id = "amd-test",
+            Manufacturer = GpuManufacturer.AMD,
+            Model = "Test Radeon"
+        });
+        Assert.All(report.Controls, control => Assert.Equal(CapabilityState.Unsupported, control.State));
+        Assert.All(report.Monitors, monitor => Assert.NotEqual(CapabilityState.Supported, monitor.State));
+    }
+
+    [Fact]
     public void ApplySettings_RejectsVoltageAndOutOfRange()
     {
         var adapter = new NvidiaAdapter();
@@ -225,7 +249,7 @@ public class HardwareAdapterTests
         };
         var result = adapter.ApplySettings(info, settings);
         Assert.False(result.Success);
-        Assert.Contains("core_clock", result.Errors);
+        Assert.Contains("core_clock", result.UnsupportedSettings);
         Assert.Contains("voltage", result.UnsupportedSettings);
     }
 }
@@ -235,7 +259,7 @@ public class ProfileServiceTests
     [Fact]
     public void Validate_ReportsUnsupportedVoltage()
     {
-        using var manager = new GpuAdapterManager();
+        using var manager = new GpuAdapterManager(true);
         using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"profilesvc_{Guid.NewGuid():N}.db"));
         var service = new GpuProfileService(new GpuProfileRepository(db), manager);
 
@@ -250,7 +274,7 @@ public class ProfileServiceTests
     [Fact]
     public void Duplicate_ReturnsCopy()
     {
-        using var manager = new GpuAdapterManager();
+        using var manager = new GpuAdapterManager(true);
         using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"profilesvc2_{Guid.NewGuid():N}.db"));
         var service = new GpuProfileService(new GpuProfileRepository(db), manager);
 
@@ -267,9 +291,62 @@ public class ProfileServiceTests
 public class BenchmarkEngineTests
 {
     [Fact]
+    public void StandardBenchmark_EnforcesFixedConfiguration()
+    {
+        using var manager = new GpuAdapterManager(true);
+        using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_standard_{Guid.NewGuid():N}.db"));
+        using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
+        var repository = new BenchmarkRepository(db);
+        using var engine = new BenchmarkEngine(monitoring, repository, manager);
+
+        var result = engine.Start(new BenchmarkConfiguration
+        {
+            Name = "Standard",
+            Mode = BenchmarkMode.Standard,
+            SceneId = "ignored",
+            QualityPreset = "Ultra",
+            ResolutionWidth = 2560,
+            ResolutionHeight = 1440,
+            DurationSeconds = 5,
+            GpuId = "mock-nvidia-rtx-4080"
+        });
+
+        Assert.Equal("builtin-standard", result.Result.SceneId);
+        Assert.Equal("High", result.Result.QualityPreset);
+        Assert.Equal(1920, result.Result.ResolutionWidth);
+        Assert.Equal(1080, result.Result.ResolutionHeight);
+        Assert.Equal(60, result.Result.DurationSeconds);
+        engine.Complete(cancelled: true);
+    }
+
+    [Fact]
+    public void CancelledBenchmark_IsNotPersisted()
+    {
+        using var manager = new GpuAdapterManager(true);
+        using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_cancel_{Guid.NewGuid():N}.db"));
+        using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
+        var repository = new BenchmarkRepository(db);
+        using var engine = new BenchmarkEngine(monitoring, repository, manager);
+
+        engine.Start(new BenchmarkConfiguration
+        {
+            Name = "Cancelled",
+            Mode = BenchmarkMode.Custom,
+            SceneId = "scene",
+            DurationSeconds = 1,
+            GpuId = "mock-nvidia-rtx-4080"
+        });
+        engine.AddFrameSamples(new[] { new BenchmarkFrameSample { Fps = 60, FrameTimeMs = 16.67 } });
+        var completed = engine.Complete(cancelled: true);
+
+        Assert.False(completed.Success);
+        Assert.Empty(repository.GetAll());
+    }
+
+    [Fact]
     public void Complete_AggregatesRendererFrameSamples()
     {
-        using var manager = new GpuAdapterManager();
+        using var manager = new GpuAdapterManager(true);
         using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_{Guid.NewGuid():N}.db"));
         using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
         var repository = new BenchmarkRepository(db);
@@ -306,7 +383,7 @@ public class BenchmarkEngineTests
     [Fact]
     public void Complete_FailsWithoutMeasuredFrames()
     {
-        using var manager = new GpuAdapterManager();
+        using var manager = new GpuAdapterManager(true);
         using var db = new DatabaseContext(Path.Combine(Path.GetTempPath(), $"benchmark_{Guid.NewGuid():N}.db"));
         using var monitoring = new GpuMonitoringService(manager, TimeSpan.FromSeconds(60));
         var repository = new BenchmarkRepository(db);

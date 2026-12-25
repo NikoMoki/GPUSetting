@@ -98,8 +98,10 @@ public class GpuController : ControllerBase
         var adapter = _adapterManager.GetAdapterForGpu(gpu);
         if (adapter == null) return NotFound(new { error = "No adapter available." });
 
-        adapter.ResetToDefaults(gpu);
-        return Ok(new { success = true, message = "Settings reset to defaults." });
+        var result = adapter.ResetToDefaults(gpu);
+        if (!result.Success)
+            return BadRequest(new { success = false, message = result.Message, errors = result.Errors });
+        return Ok(new { success = true, message = result.Message });
     }
 
     private static double? GetRequestedValue(GpuSettings s, string id) => id switch

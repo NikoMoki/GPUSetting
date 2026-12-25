@@ -19,4 +19,14 @@ if ($LASTEXITCODE -ne 0) {
   exit 1
 }
 
+$frontendPublish = Join-Path $PSScriptRoot 'frontend/dist'
+if (-not (Test-Path $frontendPublish)) {
+    throw 'Frontend build is missing. Run npm run build in the frontend directory first.'
+}
+
+$publishPath = Join-Path $PSScriptRoot 'companion/Companion.API/bin/Release/net10.0-windows/win-x64/publish'
+$frontendDestination = Join-Path $publishPath 'frontend'
+New-Item -ItemType Directory -Force -Path $frontendDestination | Out-Null
+Copy-Item -Path (Join-Path $frontendPublish '*') -Destination $frontendDestination -Recurse -Force
+
 Write-Host "Companion published to companion/Companion.API/bin/Release/net10.0-windows/win-x64/publish" -ForegroundColor Green

@@ -23,14 +23,30 @@ const getBaseUrl = () => {
 
 async function request(path: string, opts: RequestInit = {}) {
   const base = getBaseUrl();
-  const token = localStorage.getItem('gpust:token');
-  const headers = new Headers(opts.headers as HeadersInit);
-  headers.set('Content-Type', 'application/json');
-  if (token) headers.set('X-Access-Token', token);
   const origin = base || window.location.origin;
-  headers.set('Origin', origin);
+  const makeRequest = async (retryToken: string | null) => {
+    const headers = new Headers(opts.headers as HeadersInit);
+    headers.set('Content-Type', 'application/json');
+    if (retryToken) headers.set('X-Access-Token', retryToken);
+    headers.set('Origin', origin);
+    return fetch(`${base}${path}`, { ...opts, headers });
+  };
 
-  const res = await fetch(`${base}${path}`, { ...opts, headers });
+  let token = localStorage.getItem('gpust:token');
+  let res = await makeRequest(token);
+  if (res.status === 401) {
+    const tokenResponse = await fetch(`${base}/api/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin },
+    });
+    if (!tokenResponse.ok)
+      throw new Error('Unable to authorize with the local Companion.');
+    const tokenData = await tokenResponse.json();
+    const issuedToken = String(tokenData.token);
+    token = issuedToken;
+    localStorage.setItem('gpust:token', issuedToken);
+    res = await makeRequest(token);
+  }
   if (res.status === 401) {
     throw new Error('Unauthorized: obtain a fresh access token.');
   }
@@ -255,6 +271,27 @@ export const api = {
     if (token) headers.set('X-Access-Token', token);
     headers.set('Origin', base || window.location.origin);
     const res = await fetch(`${base}/api/model/upload`, {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(body || `Model upload failed: ${res.status}`);
+    }
+    const model = await res.json();
+    if (model.filePath?.startsWith('/')) model.filePath = `${base}${model.filePath}`;
+    return model;
+  },
+  async uploadModelFiles(files: File[]): Promise<ModelInfo> {
+    const base = getBaseUrl();
+    const token = localStorage.getItem('gpust:token');
+    const form = new FormData();
+    files.forEach((file) => form.append('files', file));
+    const headers = new Headers();
+    if (token) headers.set('X-Access-Token', token);
+    headers.set('Origin', base || window.location.origin);
+    const res = await fetch(`${base}/api/model/upload-files`, {
       method: 'POST',
       headers,
       body: form,

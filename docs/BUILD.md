@@ -63,6 +63,19 @@ npm run build
 
 The production output goes to `frontend/dist/`.
 
+## Production launch
+
+Build the frontend, publish the Companion, and run:
+
+```powershell
+npm run build --prefix frontend
+.\publish-companion.ps1
+.\companion\Companion.API\bin\Release\net10.0-windows\win-x64\publish\Companion.API.exe
+```
+
+Open `http://127.0.0.1:47123/`. The Companion serves the React UI and `/api`
+routes from the same loopback origin.
+
 ## 4. Run the application (development)
 
 Start the Companion:

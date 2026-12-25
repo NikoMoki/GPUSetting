@@ -4,7 +4,7 @@
 #define MyAppName "GPUSetting"
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "GPUSetting"
-#define MyAppURL "https://gpussetting.example.com"
+#define MyAppURL "https://github.com/NikoMoki/GPUSetting"
 #define MyAppExeName "Companion.API.exe"
 
 [Setup]
